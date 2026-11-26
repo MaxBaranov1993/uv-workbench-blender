@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+.DS_Store
+# Autodesk Maya icons exported from a local licensed Maya: personal use only, never publish
+uv_workbench/icons/maya/
+# local leftovers
+backup_codex_1.3.0/
+tests/gui_screens/
+tests/gui_out/
+marking-menu-preview.png
+UV-Workbench-Blender.zip

@@ -1,0 +1,156 @@
+"""Settings stored with the scene and editable without changing the mesh."""
+
+import bpy
+from bpy.props import (
+    BoolProperty, CollectionProperty, EnumProperty, FloatProperty, FloatVectorProperty,
+    IntProperty, PointerProperty, StringProperty,
+)
+
+
+def options(*pairs):
+    return [(key, label, "") for key, label in pairs]
+
+
+class UVW_Preset(bpy.types.PropertyGroup):
+    kind: StringProperty()
+    value: FloatProperty()
+
+
+class UVW_Settings(bpy.types.PropertyGroup):
+    navigation_hotkeys: BoolProperty(name="Maya Hotkeys", default=True,
+                                     description="Maya 2026 hotkeys (Alt navigation, F frame, Ctrl+1 isolate, Q/W, "
+                                                 "Z undo, F8-F12, 1-7 display, X/C/V snapping…). Blender's G/R/S, E, A "
+                                                 "and L stay. Off: every key goes back to Blender")
+
+    marking_enabled: BoolProperty(name="Right-click Marking Menus", default=True,
+                                  description="Use Workbench marking gestures in the 3D View and UV Editor")
+    marking_component: StringProperty(options={'SKIP_SAVE'})
+    uv_corner_mode: BoolProperty(options={'SKIP_SAVE'})
+    corner_saved_sync: BoolProperty(options={'SKIP_SAVE'})
+    corner_saved_sticky: StringProperty(default='SHARED_LOCATION', options={'SKIP_SAVE'})
+
+    interaction: BoolProperty(name="UV Workbench Mouse", default=True,
+                              description="Use the Workbench's select modes, selection constraints and click order in the UV Editor")
+    mouse_mode: EnumProperty(name="Selection Method", items=options(
+        ('PICK', 'Pick/Marquee'), ('DRAG', 'Drag'), ('TWEAK', 'Tweak/Marquee')))
+    tweak: EnumProperty(name="Tweak", items=options(('MOVE', 'Move'), ('ROTATE', 'Rotate'), ('SCALE', 'Scale')))
+    mesh_vertex: BoolProperty()
+    symmetry: EnumProperty(name="Symmetry", items=options(
+        ('OFF', 'Off'), ('OBJECT_X', 'Object X'), ('OBJECT_Y', 'Object Y'), ('OBJECT_Z', 'Object Z'),
+        ('WORLD_X', 'World X'), ('WORLD_Y', 'World Y'), ('WORLD_Z', 'World Z'), ('TOPO', 'Topology'),
+        ('UV_U', 'UV U'), ('UV_V', 'UV V')))
+    topo_axis: EnumProperty(name="Topology Axis", items=options(('X', 'X'), ('Y', 'Y'), ('Z', 'Z')))
+    sym_uv_axis: EnumProperty(name="Mirror UV Axis", items=options(('UV_U', 'U'), ('UV_V', 'V')))
+    sym_side: EnumProperty(name="Source Side", items=options(('LOW', 'Low to High'), ('HIGH', 'High to Low')))
+    sym_tolerance: FloatProperty(name="Symmetry Tolerance", default=.01, min=.000001, precision=4)
+    sym_center: FloatProperty(name="Mirror Line", default=.5, precision=4)
+    selection_constraint: EnumProperty(name="Selection Constraint", items=options(
+        ('OFF', 'Off'), ('BACK', 'Back-Facing'), ('FRONT', 'Front-Facing'), ('GEOMETRY', 'Geometry Borders'),
+        ('TEXTURE', 'Texture Borders'), ('LOOP', 'UV Edge Loop'), ('RING', 'UV Edge Ring'), ('SHELL', 'UV Shell')))
+    transform_constraint: EnumProperty(name="Transform Constraint", items=options(('OFF', 'Off'), ('EDGE', 'Edge Slide')))
+    soft_enable: BoolProperty(name="Soft Select")
+    soft_space: EnumProperty(name="Falloff Mode", items=options(
+        ('VOLUME', 'Volume'), ('SURFACE', 'Surface'), ('GLOBAL', 'Global'), ('OBJECT', 'Object')))
+    soft_radius: FloatProperty(name="Radius", default=.15, min=.000001, precision=4)
+    soft_curve: EnumProperty(name="Falloff", items=options(
+        ('SMOOTH', 'Smooth'), ('LINEAR', 'Linear'), ('SHARP', 'Sharp'), ('ROOT', 'Root'),
+        ('CONSTANT', 'Constant'), ('CUSTOM', 'Custom Curve')))
+    curve_tree: PointerProperty(type=bpy.types.NodeTree)
+
+    @property
+    def soft_mapping(self):
+        return self.curve_tree.nodes[0].mapping
+
+    pivot_source: EnumProperty(name="Pivot Source", items=options(('SELECTION', 'Selection'), ('AREA', 'UV Area')))
+    pivot_anchor: IntProperty(default=-1, min=-1, max=8)
+    pivot_manual: BoolProperty()
+    pivot_uv: FloatVectorProperty(name="Pivot UV", size=2, default=(.5, .5), precision=4)
+    origin_uv: FloatVectorProperty(name="Origin", size=2, default=(0.0, 0.0), precision=4,
+                                   description="Reference point for placing the selection's anchor")
+    show_origin: BoolProperty(name="Show Origin", default=True, description="Draw the origin marker in the UV Editor")
+    pivot_u_min: FloatProperty(name="U Min", default=0.0)
+    pivot_u_max: FloatProperty(name="U Max", default=1.0)
+    pivot_v_min: FloatProperty(name="V Min", default=0.0)
+    pivot_v_max: FloatProperty(name="V Max", default=1.0)
+
+    @property
+    def pivot_box(self):
+        return ((self.pivot_u_min, self.pivot_u_max), (self.pivot_v_min, self.pivot_v_max))
+
+    move_uv: FloatVectorProperty(name="Position UV", size=2, precision=4)
+    move_relative: BoolProperty(name="Relative", default=True)
+    nudge: FloatProperty(name="Nudge", default=.1, min=.000001, precision=4)
+    move_snap: BoolProperty(name="Step Snap")
+    move_step: FloatProperty(name="Increment", default=.1, min=.000001, precision=4)
+    retain_spacing: BoolProperty(name="Retain Component Spacing", default=True)
+    distribute_u: BoolProperty(name="U", default=True)
+    distribute_v: BoolProperty(name="V")
+    angle: FloatProperty(name="Degrees", default=90, precision=2)
+    rotate_snap: BoolProperty(name="Step Snap")
+    rotate_step: FloatProperty(name="Increment", default=15, min=.000001)
+    scale: FloatProperty(name="Factor", default=2, precision=4)
+    scale_u: BoolProperty(name="U", default=True)
+    scale_v: BoolProperty(name="V", default=True)
+    scale_snap: BoolProperty(name="Step Snap")
+    scale_step: FloatProperty(name="Increment", default=1, min=.000001, precision=4)
+    prevent_negative: BoolProperty(name="Prevent Negative Scale", default=True)
+    flip_u: BoolProperty(name="U", default=True)
+    flip_v: BoolProperty(name="V")
+    texel_density: FloatProperty(name="Texel Density (px/unit)", default=128, min=.000001, precision=4)
+    map_size: IntProperty(name="Map Size", default=512, min=1, max=65536)
+    presets: CollectionProperty(type=UVW_Preset)
+
+    projection_axis: EnumProperty(name="Projection Axis", items=options(
+        ('AUTO', 'Auto'), ('X', 'X'), ('Y', 'Y'), ('Z', 'Z')))
+    projection_keep_aspect: BoolProperty(name="Keep Aspect Ratio", default=True)
+    smart_angle: FloatProperty(name="Automatic Angle", default=66, min=1, max=89)
+    seam_angle: FloatProperty(name="Seam Angle", default=45, min=0, max=180)
+    seam_select: BoolProperty(name="Select Seams Only")
+    stitch_reverse: BoolProperty()
+    iterations: IntProperty(name="Iterations", default=20, min=1, max=300)
+    unfold_axis: EnumProperty(name="Unfold Along", items=options(('U', 'U'), ('V', 'V')))
+    unfold_method: EnumProperty(name="Unfold Method", items=options(
+        ('ANGLE_BASED', 'Angle Based'), ('CONFORMAL', 'Conformal'), ('MINIMUM_STRETCH', 'Minimum Stretch')),
+        default='MINIMUM_STRETCH')
+    straight_angle: FloatProperty(name="Tolerance °", default=30, min=0, max=90)
+    straight_u: BoolProperty(name="U", default=True)
+    straight_v: BoolProperty(name="V", default=True)
+
+    snap_u_min: FloatProperty(name="U Min", default=0.0)
+    snap_u_max: FloatProperty(name="U Max", default=1.0)
+    snap_v_min: FloatProperty(name="V Min", default=0.0)
+    snap_v_max: FloatProperty(name="V Max", default=1.0)
+
+    @property
+    def snap_box(self):
+        return ((self.snap_u_min, self.snap_u_max), (self.snap_v_min, self.snap_v_max))
+
+    snap_reverse: BoolProperty()
+    grid_u: IntProperty(name="Grid U", default=10, min=1, max=65536)
+    grid_v: IntProperty(name="Grid V", default=10, min=1, max=65536)
+    match_tolerance: FloatProperty(name="UV Tolerance", default=.001, min=.000001, precision=5)
+    normalize_u: BoolProperty(name="U", default=True)
+    normalize_v: BoolProperty(name="V", default=True)
+    normalize_keep_aspect: BoolProperty(name="Keep Aspect Ratio", default=True)
+    shell_padding: FloatProperty(name="Shell Padding", default=.01, min=0, precision=4)
+    layout_margin: FloatProperty(name="Layout Margin", default=.01, min=0, max=.49, precision=4)
+    layout_rotate: BoolProperty(name="Rotate", default=True)
+    layout_scale: BoolProperty(name="Scale to Fit", default=True)
+    layout_udim: EnumProperty(name="Layout Tile", items=options(
+        ('ZERO', '0–1 Tile'), ('ORIGINAL_AABB', 'Original Bounds'),
+        ('ACTIVE_UDIM', 'Active Tile'), ('CLOSEST_UDIM', 'Closest Tile')), default='ZERO')
+    layout_axis: EnumProperty(name="Layout Along", items=options(('U', 'U'), ('V', 'V')))
+    stack_tolerance: FloatProperty(name="Similarity Tolerance", default=.03, min=.0001, max=1, precision=4)
+    random_u: FloatProperty(name="Max U Offset", default=.1, min=0, precision=3)
+    random_v: FloatProperty(name="Max V Offset", default=.1, min=0, precision=3)
+    random_rotate: FloatProperty(name="Max Rotation °", default=30, min=0)
+    random_scale: FloatProperty(name="Max Scale Change", default=.15, min=0, max=.99)
+    random_seed: IntProperty(name="Seed", default=0, min=0)
+    measure_mode: EnumProperty(name="Measure Type", items=options(
+        ('PIXEL', 'Pixel Distance'), ('U', 'U Distance'), ('V', 'V Distance'), ('ANGLE', 'Angle Between')))
+    measurement: FloatProperty(name="Measurement", precision=5)
+    brush_radius: IntProperty(name="Brush Radius (px)", default=38, min=2, max=400)
+    brush_strength: FloatProperty(name="Brush Strength", default=.45, min=.01, max=1, subtype='FACTOR')
+    lattice_u: IntProperty(name="Lattice U", default=3, min=2, max=10)
+    lattice_v: IntProperty(name="Lattice V", default=3, min=2, max=10)
+    display_checker: PointerProperty(type=bpy.types.Image)
