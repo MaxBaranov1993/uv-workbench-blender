@@ -146,7 +146,6 @@ def run():
 
         def prepare():
             reset(context, obj, state, sub_mode if space == 'VIEW_3D' else 'FACE')
-            context.scene.uv_workbench.mapping_engine = 'BLENDER'
             if space == 'UV':
                 with context.temp_override(area=area, region=window_region(area)):
                     context.tool_settings.use_uv_select_sync = False

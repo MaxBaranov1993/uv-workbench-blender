@@ -9,7 +9,7 @@ from mathutils import Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import uv_workbench
-from uv_workbench import maya_mapping, shelf, topology
+from uv_workbench import shelf, topology
 
 
 def invoke(action):
@@ -108,11 +108,8 @@ with ctx.temp_override(area=view, region=topology.window_region(view)):
     strip.select_set(True)
     ctx.view_layer.objects.active = strip
     s = ctx.scene.uv_workbench
-    for engine in ('BLENDER', 'MAYA') if '--native-shelf' in sys.argv else ('BLENDER',):
-        if engine == 'MAYA':
-            assert maya_mapping.find_mayapy()
+    for engine in ('BLENDER',):
         bpy.ops.object.mode_set(mode='EDIT')
-        s.mapping_engine = engine
         ctx.tool_settings.mesh_select_mode = (False, False, True)
         bpy.ops.mesh.select_all(action='SELECT')
         invoke('PERIMETER')

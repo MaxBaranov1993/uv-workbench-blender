@@ -139,14 +139,10 @@ class UVW_Settings(bpy.types.PropertyGroup):
     qa_tile: IntProperty(name="UDIM Tile", default=1001, min=1001, max=2000)
     qa_density_tolerance: FloatProperty(name="Tolerance (%)", default=10, min=0, max=100, precision=1)
 
-    mapping_engine: EnumProperty(name="Mapping Engine", items=(
-        ('AUTO', "Auto (Maya if installed)", "Use installed Maya for supported projections. Shelf edge tools run locally"),
-        ('MAYA', "Maya", "Require Autodesk Maya for supported projections and shelf edge tools"),
-        ('BLENDER', "Blender", "Use local Blender projections and shelf edge tools"),
-    ), default='AUTO')
-    maya_planar_axis: EnumProperty(name="Maya Planar Direction", items=options(
+    maya_planar_axis: EnumProperty(name="Planar Direction", items=options(
         ('X', 'X'), ('Y', 'Y'), ('Z', 'Z'), ('B', 'Best Plane')), default='X')
-    maya_keep_image_ratio: BoolProperty(name="Keep Image Ratio")
+    maya_keep_image_ratio: BoolProperty(name="Keep Image Ratio",
+                                          description="Scale U and V equally instead of filling the 0-1 square")
     maya_auto_planes: EnumProperty(name="Projection Planes", items=options(
         ('4', '4'), ('5', '5'), ('6', '6'), ('8', '8'), ('12', '12')), default='6')
     maya_auto_spacing: FloatProperty(name="Spacing (%)", default=.2, min=0, max=5)

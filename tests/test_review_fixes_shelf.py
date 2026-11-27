@@ -15,7 +15,10 @@ from mathutils import Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import uv_workbench
-from uv_workbench import maya_keys, maya_mapping, paint_select, shelf, topology
+from uv_workbench import maya_keys, paint_select, shelf, topology
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import maya_reference
+MAYA = maya_reference.find_mayapy()
 
 
 def action(name):
@@ -206,8 +209,7 @@ def edge_parity(label, vertices, faces, selection_mode, picked, command):
     select(obj)
     bpy.ops.object.mode_set(mode='EDIT')
     outputs = {}
-    for engine in ('AUTO', 'MAYA'):
-        ctx.scene.uv_workbench.mapping_engine = engine
+    for engine in ('AUTO', 'MAYA') if MAYA else ('AUTO',):
         ctx.tool_settings.mesh_select_mode = tuple(m == selection_mode for m in ('VERT', 'EDGE', 'FACE'))
         bpy.ops.mesh.select_all(action='DESELECT')
         bm = bmesh.from_edit_mesh(mesh)
@@ -222,12 +224,14 @@ def edge_parity(label, vertices, faces, selection_mode, picked, command):
                 if elem.index in picked:
                     elem.select_set(True)
         bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=False)
-        with (patch.object(maya_mapping, 'find_mayapy', side_effect=AssertionError('Auto looked for Maya'))
-              if engine == 'AUTO' else nullcontext()):
-            action(command)
+        if engine == 'AUTO':
+            with patch.object(maya_reference.subprocess, 'run', side_effect=AssertionError('Ran Maya')):
+                action(command)
+        else:
+            maya_reference.shelf_edges(ctx, command, MAYA)
         assert tuple(ctx.tool_settings.mesh_select_mode) == (False, True, False)
         outputs[engine] = {tuple(sorted(v.index for v in edge.verts)) for edge in bm.edges if edge.select}
-    assert outputs['AUTO'] == outputs['MAYA'], (label, outputs)
+    assert not MAYA or outputs['AUTO'] == outputs['MAYA'], (label, outputs)
     bpy.ops.object.mode_set(mode='OBJECT')
     print('PASS local/Maya edge parity', label, flush=True)
 
@@ -250,9 +254,9 @@ def edge_tools():
     edge_parity('equal-angle branch', fan, [(0, i + 1, (i + 1) % 9 + 1) for i in range(9)],
                 'EDGE', {(0, 8)}, 'CONTIGUOUS')
     error = SimpleNamespace(returncode=7, stdout='Unrelated stdout trailer', stderr='bad library\n\nplugin detail\n')
-    with patch.object(maya_mapping.subprocess, 'run', return_value=error):
+    with patch.object(maya_reference.subprocess, 'run', return_value=error):
         try:
-            maya_mapping.run_engine('mock-mayapy', {})
+            maya_reference.run_engine('mock-mayapy', {})
         except ValueError as exc:
             assert 'bad library' in str(exc) and 'plugin detail' in str(exc) and '7' in str(exc)
         else:

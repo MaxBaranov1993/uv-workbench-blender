@@ -35,7 +35,7 @@
 
 Кнопки идут в порядке полки Maya P62 Assets. **Delete History** запекает результат модификаторов выделенных мешей (в Edit Mode — мешей в режиме редактирования) с подтверждением; модификаторы, скрытые во вьюпорте, тоже запекаются с их viewport-настройками. **Non-Deformer History** для выделенных мешей применяет поддерживаемые modeling-модификаторы от начала стека до первого деформера или неподдерживаемого модификатора. **Invert Selection** учитывает активный редактор. **Reset**, **Freeze** и **Center Pivot** используют команды Blender для сброса, применения трансформаций и установки origin в центр габаритов. Reset работает с любыми объектами (включая Empty); Freeze и Center Pivot обрабатывают поддерживаемые типы и сообщают, какие объекты пропущены.
 
-**Bake Pivot** использует позицию и ориентацию 3D Cursor, сохраняя мировые координаты геометрии и дочерних объектов. Неподходящие объекты пропускаются с сообщением. **Set to Face** задаёт нормали выделенным углам. **Contiguous Edges** расширяет выделение от выбранных рёбер, а **To Edge Perimeter** выбирает граничные рёбра. По умолчанию (Mapping Engine = Auto) обе команды работают локальным алгоритмом, повторяющим результат Maya, без задержки на запуск mayapy. Команды Maya используются только при явном выборе **Mapping Engine = Maya**.
+**Bake Pivot** использует позицию и ориентацию 3D Cursor, сохраняя мировые координаты геометрии и дочерних объектов. Неподходящие объекты пропускаются с сообщением. **Set to Face** задаёт нормали выделенным углам. **Contiguous Edges** расширяет выделение от выбранных рёбер, а **To Edge Perimeter** выбирает граничные рёбра. Обе команды работают в Blender и выбирают те же рёбра, что Maya.
 
 ### Marking menus в 3D-виде
 
@@ -55,6 +55,21 @@
 - клик без движения оставляет меню открытым; Esc закрывает;
 - каждый пункт — один шаг отмены (Z / Ctrl+Z).
 
+Команды Maya, для которых в Blender нет готового оператора, написаны в аддоне (`uv_workbench/mesh_extras.py`) и работают без Maya:
+
+- **Edit Edge Flow** ставит выделенные петли на гладкую кривую между соседними петлями;
+- **Merge Edge Tool** сливает два выделенных граничных ребра;
+- **Reorder Vertices** нумерует вершины от трёх соседних вершин одной грани (выделяются по очереди, Shift-клик); **Transfer Vertex Order** переносит этот порядок с активного меша на второй меш с той же топологией (в обоих выделите одни и те же три вершины);
+- **Booleans → Slice / Hole Punch / Cut Out**: активный меш режется остальными выделенными; остаётся открытый меш без граней резака, резаки прячутся, как в Maya;
+- **Project Curve on Mesh** создаёт копию кривой на поверхности меша (вдоль направления взгляда, иначе по ближайшей точке); **Split Mesh with Projected Curve** режет меш кривой;
+- **Assign Invisible Faces** прячет выделенные грани, без выделения показывает их снова;
+- **Apply Color** закрашивает выделенные вершины или грани в активном Color Attribute;
+- **Smart Extrude**, **Duplicate Edges**, **Remesh**, **Retopologize** — через соответствующие инструменты Blender;
+- Shift+ПКМ без выделения: **Pipe, Helix, Gear, Soccer Ball, Super Ellipse, Type, SVG** вдобавок к стандартным примитивам;
+- UV: **Delete UVs** (грани собираются в точку 0,0 и находятся через Select Unmapped Faces), **Map UV Border** (граница шелла на края 0–1), **Display Image**; подменю **Mapping** в UV-меню 3D-вида — радиальное, как в Maya.
+
+Не перенесены пункты, для которых в Blender нет отображения: Toggle Border Edges, Toggle Hidden Triangles и Toggle Vertices во вьюпорте, Toggle Shell Borders и Texture Borders в UV Editor, а также примитивы Spherical Harmonics и Ultra Shape.
+
 Меню само подстраивается под размер окна: длинный список не перекрывает кольцо, при нехватке места делится на колонки, подменю открывается сбоку от родителя, горизонтальные промежутки кольца уменьшаются при нехватке ширины. Если меню приходится сдвинуть целиком, курсор переносится в его центр. Когда кольцо не помещается, команды доступны списком с прокруткой. Клик открывает подменю, **Back** возвращает к предыдущему списку. В узком UV Editor боковая панель открывается по N, чтобы сохранить место для холста.
 
 ### UV Editor
@@ -67,13 +82,17 @@
 
 ![Панель UV Workbench](docs/images/uv-panel.png)
 
-### Mapping через установленную Maya
+### Mapping как в Maya
 
-**Shift+ПКМ → Mapping** в 3D-виде открывает Planar Map X/Y/Z, Planar, Cylindrical, Spherical, Automatic, Camera-Based и Normal-Based. Проекции также доступны в **UV Workbench → Create**.
+**Shift+ПКМ → Mapping** в 3D-виде открывает Planar Map X/Y/Z, Planar, Cylindrical, Spherical, Automatic, Camera-Based и Normal-Based. Проекции также доступны в **UV Workbench → Create**. Всё считается в Blender, Maya не нужна; UV записываются только выбранным граням текущей карты.
 
-**Mapping Engine → Auto (Maya if installed)** запускает Autodesk Maya через локальный `mayapy` для Planar X/Y/Z, Planar, Cylindrical, Spherical, Automatic и Best Plane. Maya получает копию геометрии выбранных мешей, а в Blender записываются UV только выбранных граней текущей карты. Оси X/Y/Z указаны в системе Maya Y-up. У Automatic можно настроить число плоскостей и зазор, у Planar — направление и сохранение пропорций.
+- **Planar Map X/Y/Z** и **Planar** проецируют вдоль мировых осей в системе Maya (Y — вверх) и растягивают выделение на квадрат 0–1; **Keep Image Ratio** сохраняет пропорции. Результат совпадает с Maya 2026.
+- **Cylindrical** и **Spherical** — как Maya с Smart Fit: ось Y через центр габаритов выделения, U — угол вокруг оси, V — высота (цилиндр) или широта (сфера). Результат совпадает с Maya, кроме граней, которые охватывают саму ось (крышки), — их Maya режет произвольно.
+- **Automatic** раскладывает грани по наборам плоскостей Maya (4, 5, 6, 8 или 12), каждый связный кусок становится шеллом, все шеллы в одном масштабе укладываются в квадрат 0–1 с отступом **Spacing**. Шеллы и масштаб как в Maya, сама раскладка в квадрате похожая, но не идентичная.
+- **Best Plane** проецирует на плоскость, наилучшим образом проходящую через выделение, длинной стороной вдоль U.
+- **Camera-Based** использует текущий 3D View, **Normal-Based** — среднюю нормаль выделения.
 
-Camera-Based и Normal-Based в пакетном режиме используют проекцию Blender. Для этих двух команд исходным видом служит текущий 3D View или выбранная геометрия соответственно. Профиль **Maya** требует нативного расчёта и сообщает, если команда требует Maya Viewport. Для ручного пути к движку можно задать переменную окружения `UV_WORKBENCH_MAYAPY`.
+Shift-клик по кнопке открывает настройки команды: направление и Keep Image Ratio у Planar, число плоскостей и Spacing у Automatic.
 
 ### UV QA перед экспортом
 
@@ -287,8 +306,10 @@ Camera-Based и Normal-Based в пакетном режиме использую
 ```
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_uv_shells.py
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_uv_qa.py
-# The next test needs Autodesk Maya installed.
-Blender --background --factory-startup --python-exit-code 1 --python tests/test_maya_mapping.py
+Blender --background --factory-startup --python-exit-code 1 --python tests/test_mapping.py
+Blender --background --factory-startup --python-exit-code 1 --python tests/test_maya_extras.py
+# Compares the projections with Autodesk Maya when it is installed; without Maya only checks Blender's results.
+Blender --background --factory-startup --python-exit-code 1 --python tests/test_projection_parity.py
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_all_actions.py
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_marking_menus.py
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_anchor_origin.py
@@ -312,7 +333,11 @@ Blender --factory-startup --enable-event-simulate --python tests/gui_hold_uv_poi
 - Изоляция UV в Edit Mode использует скрытие граней меша. Скрытые грани пропадают также из 3D-вида до повторной команды.
 - Предпросмотр, созданный клавишами 2/3 с версии 1.5.5, действует только в 3D-виде. Если в старом файле есть модификатор `Maya Smooth Preview` из 1.5.4, проверьте его флажок рендера в Properties. По одному имени нельзя надёжно отличить его от обычного модификатора.
 
-- Unfold, Optimize и Layout считаются алгоритмами Blender — координаты могут отличаться от Maya.
+- Unfold, Optimize и Layout считаются алгоритмами Blender — координаты могут отличаться от Maya. Раскладка шеллов у Automatic похожа на Maya, но не идентична.
+- **Assign Invisible Faces** прячет грани только в Edit Mode: в Blender нет невидимых для рендера граней, как в Maya.
+- **Transfer Vertex Order** требует одинаковой топологии и одинакового направления граней (нормалей) у обоих мешей; иначе команда отказывается, а не портит порядок.
+- **Booleans Slice/Hole Punch/Cut Out** не работают с мешем, у которого есть shape keys или включённые модификаторы, — сначала примените их.
+- **Map UV Border** пропускает шеллы без одной замкнутой границы из четырёх и более UV и сообщает об этом.
 - Hotbox (удержание Space) не перенесён: короткое нажатие Space разворачивает окно.
 - Клавиши Maya без аналогов в Blender (T, Y, J, [ ], клавиши Hypershade и Node Editor) не назначены.
 

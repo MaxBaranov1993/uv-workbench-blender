@@ -35,7 +35,6 @@ def fixture():
 
 def run():
     uv_workbench.register()
-    bpy.context.scene.uv_workbench.mapping_engine = 'BLENDER'
     context = bpy.context
     obj = fixture()
     area = next(a for a in context.screen.areas if a.type == 'DOPESHEET_EDITOR')

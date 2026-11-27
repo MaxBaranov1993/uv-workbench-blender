@@ -1,4 +1,6 @@
-"""Regression tests for mapping selection, Maya axes, and the Hold-D anchor."""
+"""Regression tests for mapping selection, Maya axes, and the Hold-D anchor.
+
+With Maya installed the native projections are also compared with tests/maya_reference.py."""
 
 from pathlib import Path
 import sys
@@ -10,13 +12,22 @@ from mathutils import Vector
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import uv_workbench
-from uv_workbench import command, edit, interaction, maya_mapping, topology
+from uv_workbench import command, edit, interaction, topology
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import maya_reference
+MAYA = maya_reference.find_mayapy()
 
 
-def run(action, area):
+def run(action, area, engine='BLENDER'):
     with ctx.temp_override(area=area, region=topology.window_region(area)):
+        if engine == 'MAYA' and action in maya_reference.NATIVE_ACTIONS:
+            maya_reference.project(bpy.context, action, MAYA)
+            return
         result = bpy.ops.uv_workbench.command(action=action)
     assert result == {'FINISHED'}, (action, result)
+
+
+ENGINES = ('BLENDER', 'MAYA') if MAYA else ('BLENDER',)
 
 
 def new_mesh(name, points, faces):
@@ -84,7 +95,6 @@ view = next(a for a in ctx.screen.areas if a.type == 'VIEW_3D')
 uv_editor = next(a for a in ctx.screen.areas if a.type == 'DOPESHEET_EDITOR')
 uv_editor.ui_type = 'UV'
 s = ctx.scene.uv_workbench
-assert maya_mapping.find_mayapy(), "These projection comparisons require Autodesk Maya"
 for obj in list(bpy.data.objects):
     bpy.data.objects.remove(obj, do_unlink=True)
 
@@ -104,11 +114,10 @@ for axis, points in planes.items():
     ctx.view_layer.update()
     objects = (base, transformed)
     rows = {}
-    for engine in ('MAYA', 'BLENDER'):
-        s.mapping_engine = engine
-        run('PLANAR_' + axis, view)
+    for engine in ENGINES:
+        run('PLANAR_' + axis, view, engine)
         rows[engine] = [uv_rows(obj)[0] for obj in objects]
-    for maya, blender in zip(rows['MAYA'], rows['BLENDER']):
+    for maya, blender in zip(rows.get('MAYA', rows['BLENDER']), rows['BLENDER']):
         assert all((Vector(a) - Vector(b)).length < 1e-5 for a, b in zip(maya, blender)), rows
     for obj in objects:
         bpy.data.objects.remove(obj, do_unlink=True)
@@ -127,14 +136,13 @@ for i in (0, 1):
     bm.faces[i].select_set(True)
 selection = mesh_selection(bm.verts, bm.edges, bm.faces)
 actions = ('CYLINDER', 'SPHERE', 'AUTOMATIC', 'CONTOUR')
-for engine in ('BLENDER', 'MAYA'):
-    s.mapping_engine = engine
+for engine in ENGINES:
     for action in actions:
         reset_uv(obj)
         set_uv_faces(bm, {0} if action in {'SPHERE', 'CONTOUR'} else set())
         uv_flags = uv_selection(bm)
         before = uv_rows(obj)
-        run(action, view)
+        run(action, view, engine)
         assert changed_faces(obj, before) == {0, 1}, (engine, action, uv_rows(obj))
         assert mesh_selection(bm.verts, bm.edges, bm.faces) == selection
         assert uv_selection(bm) == uv_flags
@@ -144,11 +152,10 @@ for engine in ('BLENDER', 'MAYA'):
         reset_uv(obj)
         set_uv_faces(bm, {0})
         before = uv_rows(obj)
-        run(action, uv_editor)
+        run(action, uv_editor, engine)
         assert changed_faces(obj, before) == {0}, (engine, action, uv_rows(obj))
     print(f'PASS {engine} UV Editor maps only its selected face', flush=True)
 
-s.mapping_engine = 'BLENDER'
 tools.mesh_select_mode = (True, False, False)
 bpy.ops.mesh.select_all(action='DESELECT')
 vert = next(iter(bm.verts))
@@ -197,8 +204,7 @@ second.data.edges[0].select = True
 second.data.polygons[0].select = True
 objects = (obj, second)
 selections = [mesh_selection(o.data.vertices, o.data.edges, o.data.polygons) for o in objects]
-for engine in ('BLENDER', 'MAYA'):
-    s.mapping_engine = engine
+for engine in ('BLENDER',):
     s.projection_axis = 'AUTO'
     for action in (*actions, 'PLANAR_Z'):
         for obj in objects:

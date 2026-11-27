@@ -141,6 +141,11 @@ def sub(label, builder, **kw):
     return Item(label, sub=builder, **kw)
 
 
+def extra(label, action):
+    """Maya command implemented in mesh_extras (no single Blender operator)."""
+    return Item(label, c('uv_workbench.mesh_extra', action=action))
+
+
 def edit_mesh_items(context):
     return [(obj, bmesh.from_edit_mesh(obj.data)) for obj in context.objects_in_mode_unique_data
             if obj.type == 'MESH']
@@ -285,7 +290,9 @@ def object_context_items(context, obj, section):
                  act("Bounding Box", 'BOUNDS', checked=obj.display_type == 'BOUNDS'),
                  object_op("Freeze Transformations", 'object.transform_apply', location=True, rotation=True, scale=True),
                  object_op("Reset Transformations", 'object.location_clear'),
-                 object_op("Center Pivot", 'object.origin_set', type='ORIGIN_GEOMETRY')]
+                 object_op("Center Pivot", 'object.origin_set', type='ORIGIN_GEOMETRY'),
+                 Item("Display Local Axis", lambda c: setattr(obj, 'show_axis', not obj.show_axis),
+                      checked=obj.show_axis)]
     elif section == 'UV_SETS':
         layers = obj.data.uv_layers
         items = [act(layer.name, 'ACTIVE_UV', name=layer.name, checked=layer.active) for layer in layers]
@@ -331,7 +338,8 @@ def object_menu(context, obj):
     linear = [
         act(f"{obj.name}...", 'PROPERTIES', 'OBJECT'), DIVIDER,
         act("Select", 'SELECT'), act("Select All", 'ALL'), act("Deselect All", 'DESELECT'),
-        act("Select Hierarchy", 'HIERARCHY'), act("Invert Selection", 'INVERT'), DIVIDER,
+        act("Select Hierarchy", 'HIERARCHY'), act("Invert Selection", 'INVERT'),
+        Item("Isolate Select", c('uv_workbench.isolate')), DIVIDER,
         act("Select Similar", 'SIMILAR', option=similar_option), DIVIDER,
         act("Make Live", 'SNAP', checked=tools.use_snap and 'FACE_PROJECT' in tools.snap_elements), DIVIDER,
         sub("DG Traversal", section('TRAVERSAL')), sub("Inputs", section('INPUTS')),
@@ -416,14 +424,17 @@ def object_tools(context):
         edit_op("Offset Edge Loop Tool", 'mesh.offset_edge_loops_slide', invoke=True),
         model("Smooth", 'SMOOTH'), poly("Unsmooth", 'UNSUBDIVIDE'), poly("Subdiv Proxy", 'SUBSURF'),
         edit_op("Crease Tool", 'transform.edge_crease', invoke=True), DIVIDER,
-        edit_op("Project Curve on Mesh (Knife Project)", 'mesh.knife_project'), DIVIDER,
+        extra("Project Curve on Mesh", 'PROJECT_CURVE'),
+        edit_op("Split Mesh with Projected Curve", 'mesh.knife_project'), DIVIDER,
         poly("Mirror", 'MIRROR'), DIVIDER,
-        poly("Triangulate", 'TRIANGULATE'), poly("Quadrangulate", 'QUADRANGULATE'), poly("Reduce", 'DECIMATE'), DIVIDER,
+        poly("Triangulate", 'TRIANGULATE'), poly("Quadrangulate", 'QUADRANGULATE'), poly("Reduce", 'DECIMATE'),
+        poly("Remesh", 'REMESH'), poly("Retopologize", 'RETOPOLOGY'), DIVIDER,
         model("Separate", 'SEPARATE'), model("Combine", 'COMBINE'),
         sub("Booleans", Menu(linear=[
             Item("Union", c('uv_workbench.model', action='BOOLEAN', operation='UNION')),
             Item("Difference (A - B)", c('uv_workbench.model', action='BOOLEAN', operation='DIFFERENCE')),
-            Item("Intersection", c('uv_workbench.model', action='BOOLEAN', operation='INTERSECT'))])), DIVIDER,
+            Item("Intersection", c('uv_workbench.model', action='BOOLEAN', operation='INTERSECT')), DIVIDER,
+            extra("Slice", 'SLICE'), extra("Hole Punch", 'HOLE_PUNCH'), extra("Cut Out", 'CUT_OUT')])), DIVIDER,
         edit_op("Cleanup...", 'mesh.delete_loose', select_all=True), tool("Connect Tool", 'builtin.loop_cut'),
         model("Quad Draw Tool", 'QUAD_DRAW'), DIVIDER,
         sub("Mapping", mapping_3d),
@@ -446,7 +457,8 @@ def face_tools(context):
         'W': tool("Multi-Cut", 'builtin.knife'),
         'NW': tool("Paint Select Faces", 'builtin.select_circle'),
     }, [
-        model("Smooth Faces", 'SMOOTH'),
+        model("Smart Extrude", 'SMART_EXTRUDE'), model("Smooth Faces", 'SMOOTH'),
+        extra("Assign Invisible Faces", 'INVISIBLE'),
         op("Add Divisions To Faces", 'mesh.subdivide', invoke=True), circularize(),
         model("Connect Components", 'CONNECT'), op("Detach Components", 'mesh.split'),
         op("Triangulate Faces", 'mesh.quads_convert_to_tris'), op("Quadrangulate Faces", 'mesh.tris_convert_to_quads'),
@@ -469,6 +481,7 @@ def edge_tools(context):
         'N': sub("Merge/Collapse Edges", Menu({
             'NE': op("Merge Border Edges", 'mesh.remove_doubles'),
             'S': model("Target Weld Tool", 'TARGET_WELD'),
+            'NW': extra("Merge Edge Tool", 'MERGE_EDGES'),
             'E': op("Collapse Edge", 'mesh.edge_collapse')},
             [op("Merge Edges To Center", 'mesh.merge', type='CENTER')])),
         'NE': sub("Flip/Spin Edge", Menu({
@@ -478,10 +491,10 @@ def edge_tools(context):
         'W': tool("Multi-Cut", 'builtin.knife'),
         'NW': tool("Paint Select Edges", 'builtin.select_circle'),
     }, [
-        op("Crease Tool", 'transform.edge_crease', invoke=True),
+        op("Crease Tool", 'transform.edge_crease', invoke=True), extra("Duplicate Edges", 'DUPLICATE_EDGES'),
         op("Offset Edge Loop Tool", 'mesh.offset_edge_loops_slide', invoke=True),
         tool("Insert Edge Loop Tool", 'builtin.loop_cut'), op("Slide Edge Tool", 'transform.edge_slide', invoke=True),
-        circularize(), DIVIDER,
+        circularize(), extra("Edit Edge Flow", 'EDGE_FLOW'), DIVIDER,
         op("Add Divisions To Edge", 'mesh.subdivide', invoke=True), op("Bridge", 'mesh.bridge_edge_loops'),
         op("Fill Hole", 'mesh.fill_holes', sides=0), DIVIDER,
         model("Connect Components", 'CONNECT'), op("Detach Components", 'mesh.edge_split', type='EDGE'),
@@ -512,7 +525,8 @@ def vertex_tools(context):
         op("Crease Tool", 'transform.vert_crease', invoke=True),
         model("Connect Components", 'CONNECT'), op("Detach Components", 'mesh.edge_split', type='VERT'),
         op("Transform Component", 'transform.translate', invoke=True), tool("Connect Tool", 'builtin.loop_cut'), DIVIDER,
-        circularize(), DIVIDER,
+        circularize(), extra("Reorder Vertices", 'REORDER'), extra("Transfer Vertex Order", 'TRANSFER_ORDER'),
+        Item("Apply Color", c('uv_workbench.apply_color', True)), DIVIDER,
         sub("Mapping", mapping_3d),
         sub("Polygon Display", polygon_display('VERTEX')),
     ])
@@ -536,6 +550,20 @@ def mapping_3d(_context):
     ])
 
 
+def mapping_radial(_context):
+    # contextPolyToolsUVMappingMM.mel
+    def projection(label, action):
+        return Item(label, run=lambda c: call('uv_workbench.command', action=action),
+                    option=(lambda c: call('uv_workbench.command', True, action=action, options=True))
+                    if action in command.ACTION_OPTIONS else None)
+    return Menu({'N': projection("Planar", 'PLANAR'), 'NE': projection("Normal-Based", 'NORMAL'),
+                 'E': projection("Camera-Based", 'CAMERA'), 'SE': projection("Cylindrical", 'CYLINDER'),
+                 'S': projection("Best Plane", 'BEST_PLANE'), 'SW': projection("Spherical", 'SPHERE'),
+                 'W': projection("Contour Stretch", 'CONTOUR'), 'NW': projection("Automatic", 'AUTOMATIC')},
+                [projection("Planar Map X", 'PLANAR_X'), projection("Planar Map Y", 'PLANAR_Y'),
+                 projection("Planar Map Z", 'PLANAR_Z')])
+
+
 def uv_3d_tail():
     return [DIVIDER, toggle("Texture Borders", overlay, 'show_edge_seams'), DIVIDER,
             act("UV Editor", 'EDITOR', 'UV'), act("UV Set Editor", 'PROPERTIES', 'DATA')]
@@ -543,16 +571,16 @@ def uv_3d_tail():
 
 def uv_tools_3d(context):
     return Menu({
-        'N': sub("Mapping", mapping_3d), 'NE': uv_tool("3D Grab UV Tool", 'GRAB'),
+        'N': sub("Mapping", mapping_radial), 'NE': uv_tool("3D Grab UV Tool", 'GRAB'),
         'E': uv("Sew UVs", 'SEW'), 'SE': uv("Create UV Shell", 'SHELL'),
-        'S': uv_native("Merge UVs", 'remove_doubles'), 'W': uv("Cut UVs", 'CUT'),
+        'S': uv_native("Merge UVs", 'remove_doubles'), 'SW': extra("Delete UVs", 'DELETE_UVS'), 'W': uv("Cut UVs", 'CUT'),
         'NW': uv_tool("3D Cut and Sew UV Tool", 'CUT'),
     }, [uv("Auto Seams", 'AUTO_SEAMS')] + uv_3d_tail())
 
 
 def shell_tools_3d(context):
     return Menu({
-        'N': sub("Mapping", mapping_3d), 'NE': uv_tool("3D Grab UV Tool", 'GRAB'),
+        'N': sub("Mapping", mapping_radial), 'NE': uv_tool("3D Grab UV Tool", 'GRAB'),
         'E': uv("Optimize", 'OPTIMIZE'), 'SE': uv("Flip", 'FLIP'), 'S': uv("Auto Seams", 'AUTO_SEAMS'),
         'SW': uv("Layout", 'LAYOUT'), 'W': uv("Unfold", 'UNFOLD'), 'NW': uv_tool("3D Cut and Sew UV Tool", 'CUT'),
     }, uv_3d_tail()[1:])
@@ -568,8 +596,20 @@ def create_tools(context):
         'SE': prim("Torus", 'torus'), 'S': prim("Cube", 'cube'), 'SW': prim("Cone", 'cone'),
         'W': prim("Cylinder", 'cylinder'), 'NW': prim("Plane", 'plane'),
     }, [prim("Platonic Solid", 'ico_sphere', subdivisions=1), prim("Pyramid", 'cone', vertices=4),
-        prim("Prism", 'cylinder', vertices=3), prim("Grid", 'grid'), prim("Monkey", 'monkey'), DIVIDER,
+        prim("Prism", 'cylinder', vertices=3)] + [
+        Item(label, c('uv_workbench.primitive', kind=kind)) for kind, label in (
+            ('PIPE', "Pipe"), ('HELIX', "Helix"), ('GEAR', "Gear"), ('SOCCER', "Soccer Ball"),
+            ('SUPER_ELLIPSE', "Super Ellipse"), ('TYPE', "Type"))] + [
+        Item("SVG", import_svg), prim("Grid", 'grid'), prim("Monkey", 'monkey'), DIVIDER,
         Item("More Primitives", c('wm.call_menu', name="VIEW3D_MT_mesh_add"))])
+
+
+def import_svg(context):
+    # Maya SVG: polygons from an SVG file. Blender imports the curves; convert them with Object → Convert.
+    try:
+        return call('import_curve.svg', True)
+    except (AttributeError, RuntimeError):  # the SVG importer add-on is off
+        return call('wm.grease_pencil_import_svg', True)
 
 
 def component_kind(context):
@@ -820,9 +860,11 @@ def uv_tools(context):
                   'E': uv("Optimize", 'OPTIMIZE'), 'SE': sub("Align UVs", align_menu(False)),
                   'S': sub("Rotate UVs", rotate_menu()), 'SW': sub("Layout", layout_menu()),
                   'W': sub("Unfold", unfold_menu()), 'NW': uv("Normalize", 'NORMALIZE')}
-        linear = [uv("Distribute", 'DISTRIBUTE'), uv("Flip", 'FLIP'), uv("Symmetrize", 'SYMMETRIZE'),
+        linear = [uv("Distribute", 'DISTRIBUTE'), uv("Flip", 'FLIP'), uv("Map UV Border", 'MAP_BORDER'),
+                  uv("Symmetrize", 'SYMMETRIZE'),
                   uv("Unitize", 'UNITIZE'), DIVIDER, uv("Auto Seams", 'AUTO_SEAMS'), DIVIDER,
-                  uv("Create UV Shell", 'SHELL'), DIVIDER, uv("Cut UVs", 'CUT'), uv_native("Merge UVs", 'remove_doubles'),
+                  uv("Create UV Shell", 'SHELL'), DIVIDER, uv("Cut UVs", 'CUT'), uv("Delete UVs", 'DELETE_UVS'),
+                  uv_native("Merge UVs", 'remove_doubles'),
                   uv("Sew UVs", 'SEW'), DIVIDER,
                   uv("Measure Pixel Distance", 'MEASURE', settings={'measure_mode': 'PIXEL'}), DIVIDER]
     elif mask == 'ISLAND':
@@ -874,6 +916,8 @@ def uv_tools(context):
         sub("Reset Settings", Menu(linear=[uv("Reset UV Editor UI", 'CLEAR_SETTINGS')])), DIVIDER,
         sub("Selection Constraint", constraint('selection_constraint')),
         sub("Transform Constraint", constraint('transform_constraint')), DIVIDER,
+        Item("Display Image", in_uv_editor(c('uv_workbench.command', action='DISPLAY_IMAGE')),
+             checked=bool(context.space_data.image)),
         Item("Checker Map", in_uv_editor(lambda c: command.toggle_checker(c)),
              checked=bool(s.display_checker and context.space_data.image == s.display_checker)),
     ]

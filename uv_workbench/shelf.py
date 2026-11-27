@@ -10,7 +10,7 @@ import bpy
 from bpy.props import EnumProperty
 from mathutils import Matrix
 
-from . import command, icons, maya_mapping, mm_menus
+from . import command, icons, mm_menus
 from .topology import window_region
 
 
@@ -317,11 +317,6 @@ def local_shelf_edges(context, action):
 def run_edge_selection(context, action):
     if action == 'CONTIGUOUS' and not context.tool_settings.mesh_select_mode[1]:
         raise ValueError("Switch to Edge Select and select the starting edges")
-    if context.scene.uv_workbench.mapping_engine == 'MAYA':
-        executable = maya_mapping.find_mayapy()
-        if not executable:
-            raise ValueError("Maya's mayapy executable was not found")
-        return maya_mapping.shelf_edges(context, action, executable)
     return local_shelf_edges(context, action)
 
 

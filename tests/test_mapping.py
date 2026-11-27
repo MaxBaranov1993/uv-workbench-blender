@@ -1,4 +1,4 @@
-"""Installed Maya integration. Run in Blender with --background and --python-exit-code 1."""
+"""Native mapping commands in Object/Edit Mode and the UV Editor. Run with --background --python-exit-code 1."""
 
 from pathlib import Path
 import sys
@@ -8,7 +8,7 @@ import bpy
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import uv_workbench
-from uv_workbench import maya_mapping, mm_menus, topology
+from uv_workbench import mm_menus, topology
 
 
 uv_workbench.register()
@@ -16,8 +16,6 @@ ctx = bpy.context
 view = next(a for a in ctx.screen.areas if a.type == 'VIEW_3D')
 region = topology.window_region(view)
 s = ctx.scene.uv_workbench
-assert s.mapping_engine == 'AUTO'
-assert maya_mapping.find_mayapy(), 'This integration suite needs Autodesk Maya'
 obj = ctx.active_object
 mesh = obj.data
 original_topology = [list(f.vertices) for f in mesh.polygons]
@@ -60,12 +58,9 @@ with ctx.temp_override(area=view, region=region):
     assert partial_before[1:] == partial_after[1:]
     assert target.select and ctx.mode == 'EDIT_MESH'
     print('PASS only selected faces change with UV Sync off', flush=True)
-    s.mapping_engine = 'MAYA'
-    assert bpy.ops.uv_workbench.command(action='CAMERA') == {'CANCELLED'}
-    s.mapping_engine = 'AUTO'
     assert bpy.ops.uv_workbench.command(action='CAMERA') == {'FINISHED'}
     assert bpy.ops.uv_workbench.command(action='NORMAL') == {'FINISHED'}
-    print('PASS Camera and Normal fallback use 3D selection and strict Maya rejects Camera', flush=True)
+    print('PASS Camera and Normal use the 3D selection', flush=True)
     uv_editor = next(a for a in ctx.screen.areas if a.type == 'DOPESHEET_EDITOR')
     uv_editor.ui_type = 'UV'
     with ctx.temp_override(area=uv_editor, region=topology.window_region(uv_editor)):

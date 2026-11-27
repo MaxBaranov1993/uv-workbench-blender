@@ -264,7 +264,6 @@ class UVW_PT_create(UVW_PT_base, bpy.types.Panel):
     bl_options = {'DEFAULT_CLOSED'}
 
     def draw(self, context):
-        self.layout.prop(context.scene.uv_workbench, "mapping_engine")
         for left, right in (('AUTOMATIC', 'NORMAL'), ('CYLINDER', 'PLANAR'),
                             ('SPHERE', 'BEST_PLANE'), ('CAMERA', 'CONTOUR')):
             pair(self.layout, left, right)
@@ -443,7 +442,8 @@ class UVW_PT_options(UVW_PT_base, bpy.types.Panel):
         for label, fields in (
             ("Symmetry", ("sym_uv_axis", "sym_center", "sym_side", "sym_tolerance", "topo_axis")),
             ("Brush and Lattice", ("brush_radius", "brush_strength", "lattice_u", "lattice_v")),
-            ("Projection", ("projection_axis", "projection_keep_aspect", "smart_angle")),
+            ("Projection", ("maya_planar_axis", "maya_keep_image_ratio", "maya_auto_planes", "maya_auto_spacing",
+                            "projection_keep_aspect")),
             ("Seams and Unfold", ("seam_angle", "seam_select", "iterations", "unfold_method")),
             ("Snap and Match", ("grid_u", "grid_v", "match_tolerance", "normalize_keep_aspect")),
             ("Layout", ("layout_margin", "layout_rotate", "layout_scale", "layout_udim", "stack_tolerance")),

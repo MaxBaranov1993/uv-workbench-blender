@@ -1,4 +1,7 @@
-"""Use the installed Autodesk engine for UV projection and edge selection."""
+"""Test-only reference: run Autodesk Maya's own projection and edge commands on a copy of the selection.
+
+The add-on computes everything in Blender; tests/test_projection_parity.py uses this to compare.
+"""
 
 from dataclasses import dataclass
 import json
@@ -13,10 +16,10 @@ import bmesh
 import bpy
 from mathutils import Matrix
 
-from .topology import UVTopology, edit_objects, selection_mode
+from uv_workbench.topology import UVTopology, edit_objects, selection_mode
+from uv_workbench.projection import AXIS_ACTIONS, viewport_faces
 
 
-AXIS_ACTIONS = {f'PLANAR_{axis}': axis.lower() for axis in 'XYZ'}
 NATIVE_ACTIONS = set(AXIS_ACTIONS) | {'PLANAR', 'BEST_PLANE', 'CYLINDER', 'SPHERE', 'AUTOMATIC'}
 _TO_MAYA = Matrix(((1, 0, 0, 0), (0, 0, 1, 0), (0, -1, 0, 0), (0, 0, 0, 1)))
 
@@ -38,28 +41,6 @@ def find_mayapy():
                            "Maya*/bin/mayapy.exe")):
         candidates.extend(sorted(root.glob(pattern), reverse=True))
     return next((str(p) for p in candidates if p.is_file() and os.access(p, os.X_OK)), None)
-
-
-def engine_for(settings, action):
-    if settings.mapping_engine == 'BLENDER':
-        return None
-    if action not in NATIVE_ACTIONS:
-        if settings.mapping_engine == 'MAYA':
-            raise ValueError("This command needs a Maya viewport. Choose Auto or Blender to use the local projection")
-        return None
-    executable = find_mayapy()
-    if executable is None and settings.mapping_engine == 'MAYA':
-        raise ValueError("Maya's mayapy executable was not found")
-    return executable
-
-
-def viewport_faces(context, bm):
-    vert, edge, face = context.tool_settings.mesh_select_mode
-    if face:
-        return [f for f in bm.faces if not f.hide and f.select]
-    if edge:
-        return [f for f in bm.faces if not f.hide and any(e.select for e in f.edges)]
-    return [f for f in bm.faces if not f.hide and any(v.select for v in f.verts)] if vert else []
 
 
 @dataclass
@@ -133,7 +114,7 @@ def diagnostic_tail(output):
 
 
 def run_engine(executable, request):
-    worker = Path(__file__).with_name("maya_mapping_worker.py")
+    worker = Path(__file__).with_name("maya_reference_worker.py")
     with tempfile.TemporaryDirectory(prefix="uv-workbench-maya-") as folder:
         directory = Path(folder)
         source, result = directory / "request.json", directory / "result.json"

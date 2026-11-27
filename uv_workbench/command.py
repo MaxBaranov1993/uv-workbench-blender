@@ -7,7 +7,7 @@ import bpy
 from bpy.props import BoolProperty, FloatProperty, IntProperty, StringProperty
 from mathutils import Vector
 
-from . import edit, maya_mapping, topology
+from . import edit, projection, topology
 from .topology import EPSILON, edit_objects, leave_corner_selection, meshes, native_uv, selection_mode, set_mode, uv_area, window_region
 
 
@@ -42,6 +42,7 @@ ACTION_LABELS = {
     'ORIGIN_SET': 'Set Origin', 'ORIGIN_ANCHOR': 'Origin to Anchor', 'ORIGIN_CURSOR': 'Origin to 2D Cursor',
     'ANCHOR_TO_ORIGIN': 'Move Anchor to Origin', 'CURSOR_TO_ORIGIN': 'Rotate/Scale around Origin',
     'ORIGIN_CENTER': 'Origin to Selection Center', 'CENTER_ALL': 'Anchor + Origin to Center',
+    'DELETE_UVS': 'Delete UVs', 'MAP_BORDER': 'Map UV Border', 'DISPLAY_IMAGE': 'Display Image',
 }
 ANCHOR_NAMES = ('Bottom Left', 'Bottom', 'Bottom Right', 'Left', 'Center', 'Right', 'Top Left', 'Top', 'Top Right')
 
@@ -72,18 +73,16 @@ def place_anchor(context, point):
 
 SELECT_ACTIONS = {'ALL', 'CLEAR', 'INVERSE', 'GROW', 'SHRINK', 'GROW_LOOP', 'SHRINK_LOOP'}
 TYPES = {'BACK', 'FRONT', 'OVERLAP', 'NON_OVERLAP', 'BORDER', 'UNMAPPED'}
-MAPPING = maya_mapping.NATIVE_ACTIONS | {'NORMAL', 'CAMERA', 'CONTOUR'}
+MAPPING = projection.MAYA_ACTIONS | {'NORMAL', 'CAMERA', 'CONTOUR'}
 ARRANGE = {'SNAP_AREA', 'SNAP_TOGETHER', 'SNAP_STACK', 'DISTRIBUTE_SHELLS', 'TARGET', 'ORIENT',
            'ORIENT_EDGE', 'STACK', 'UNSTACK', 'STACK_ORIENT', 'STACK_SIMILAR', 'GATHER', 'RANDOM',
            'LAYOUT_ALONG'}
 ACTION_OPTIONS = {
-    'AUTOMATIC': ('smart_angle', 'layout_margin'),
+    'AUTOMATIC': ('maya_auto_planes', 'maya_auto_spacing'),
     'NORMAL': ('projection_keep_aspect',),
     'CAMERA': (),
-    'PLANAR': ('projection_axis', 'projection_keep_aspect'),
-    'CYLINDER': ('projection_axis',),
-    'SPHERE': ('projection_axis',),
-    'BEST_PLANE': ('projection_keep_aspect',),
+    'PLANAR': ('maya_planar_axis', 'maya_keep_image_ratio'),
+    'BEST_PLANE': ('maya_keep_image_ratio',),
     'CONTOUR': ('iterations',),
     'AUTO_SEAMS': ('seam_angle', 'seam_select'),
     'OPTIMIZE': ('iterations',), 'UNFOLD': ('unfold_method', 'iterations'),
@@ -283,51 +282,19 @@ def camera_projection(context):
 
 def project(context, data, mode, action, maya_axis=None, *, viewport=False, whole_objects=False):
     s = context.scene.uv_workbench
-    if whole_objects:
+    if whole_objects and action in projection.MAYA_ACTIONS:
+        faces = {m: list(m.bm.faces) for m in data}  # Object Mode maps the whole mesh, hidden faces too
+    elif whole_objects:
         faces = {m: m.all_faces for m in data}
     elif viewport:
-        faces = {m: maya_mapping.viewport_faces(context, m.bm) for m in data}
+        faces = {m: projection.viewport_faces(context, m.bm) for m in data}
     else:
         faces = {m: m.chosen_faces(mode) for m in data}
     if not any(faces.values()):
         raise ValueError("Select faces to project")
 
-    def solve(operator, **options):
-        if viewport:
-            with topology.temporary_mesh_faces(faces):
-                return native_uv(context, operator, viewport=True, **options)
-        return run_with_faces(context, data, mode, operator, **options)
-
-    if action == 'AUTOMATIC':
-        solve('smart_project', angle_limit=radians(s.smart_angle),
-              margin_method='FRACTION', island_margin=s.layout_margin)
-    elif action in {'CYLINDER', 'SPHERE'}:
-        native = 'cylinder_project' if action == 'CYLINDER' else 'sphere_project'
-        if s.projection_axis in {'X', 'Y'}:
-            axis = int(s.projection_axis == 'Y')
-            for m, picked in faces.items():
-                corners = [l for f in picked for l in f.loops]
-                if not corners:
-                    continue
-                coords = [l.vert.co for l in corners]
-                center = sum(coords, Vector((0, 0, 0))) / len(coords)
-                from math import asin, atan2, pi
-                points = {}
-                for f in picked:
-                    values = []
-                    for l in f.loops:
-                        co = l.vert.co - center
-                        u = atan2(co[(axis + 2) % 3], co[(axis + 1) % 3]) / (2 * pi) + .5
-                        v = asin(max(-1, min(1, co[axis] / co.length))) / pi + .5 if action == 'SPHERE' and co.length else co[axis]
-                        values.append((l, u, v))
-                    wraps = max(u for _, u, _ in values) - min(u for _, u, _ in values) > .5
-                    points.update({l: Vector((u + int(wraps and u < .5), v)) for l, u, v in values})
-                box = edit.bounds(points.values())
-                for l, p in points.items():
-                    l[m.layer].uv = edit.normalize(p, box)
-                m.flush()
-        else:
-            solve(native, direction='ALIGN_TO_OBJECT', scale_to_bounds=True)
+    if action in projection.MAYA_ACTIONS:
+        maya_projection(s, faces, action, maya_axis)
     elif action == 'CONTOUR':
         targets = []
         for m, picked in faces.items():
@@ -351,32 +318,64 @@ def project(context, data, mode, action, maya_axis=None, *, viewport=False, whol
             edit.projection(m, action, s, camera, faces=picked, maya_axis=maya_axis)
 
 
-MAYA_OPTIONS = {
-    'AUTOMATIC': ('maya_auto_planes', 'maya_auto_spacing'),
-    'PLANAR': ('maya_planar_axis', 'maya_keep_image_ratio'),
-    'BEST_PLANE': ('maya_keep_image_ratio',),
-}
+def maya_projection(s, faces, action, maya_axis):
+    """Planar X/Y/Z, Planar, Best Plane, Cylindrical, Spherical and Automatic, computed like Maya."""
+    for m, picked in faces.items():
+        picked = list(picked)
+        if not picked:
+            continue
+        world = m.obj.matrix_world
+        corners = [[world @ l.vert.co for l in f.loops] for f in picked]
+        axis = maya_axis or (s.maya_planar_axis.lower() if action == 'PLANAR' else None)
+        if action == 'BEST_PLANE' or axis == 'b':
+            normal_matrix = world.to_3x3().inverted_safe().transposed()
+            rows = projection.best_plane(corners, [normal_matrix @ f.normal for f in picked], s.maya_keep_image_ratio)
+        elif axis:
+            rows = projection.planar(corners, axis, s.maya_keep_image_ratio and action == 'PLANAR')
+        elif action == 'CYLINDER':
+            rows = projection.cylindrical(corners)
+        elif action == 'SPHERE':
+            rows = projection.spherical(corners)
+        else:
+            index = {f: i for i, f in enumerate(picked)}
+            adjacency = {i: [index[o] for e in f.edges for o in e.link_faces if o is not f and o in index]
+                         for i, f in enumerate(picked)}
+            rows = projection.automatic([[l.vert.co.copy() for l in f.loops] for f in picked],
+                                        [f.normal.copy() for f in picked], adjacency,
+                                        int(s.maya_auto_planes), s.maya_auto_spacing)
+        for f, row in zip(picked, rows):
+            for l, uv in zip(f.loops, row):
+                l[m.layer].uv = uv
+        m.flush()
 
 
 def run_mapping(context, action):
-    settings = context.scene.uv_workbench
-    # Contour Stretch is a local patch solver available with every engine setting.
-    executable = None if action == 'CONTOUR' else maya_mapping.engine_for(settings, action)
-    if executable:
-        return maya_mapping.project(context, action, executable)
     was_object = context.mode == 'OBJECT'
     viewport = was_object or not (context.area and context.area.ui_type == 'UV')
+    if was_object and not any(o.type == 'MESH' for o in context.selected_objects):
+        raise ValueError("Select a mesh to project")
     with topology.projection_edit_mode(context):
-        maya_axis = maya_mapping.AXIS_ACTIONS.get(action)
-        if maya_axis:
-            action = 'PLANAR'
-        data = meshes(context, create=True, include_unselected=viewport)
+        maya_axis = projection.AXIS_ACTIONS.get(action)
+        without_uvs = {obj.data for obj in edit_objects(context) if not obj.data.uv_layers}
+        everything = meshes(context, create=True, include_unselected=viewport)
+        # Blender also edits the active object when it is not selected; Object Mode maps the selection only.
+        data = [m for m in everything if m.obj.select_get()] if was_object else everything
+
+        def drop_new_uv_maps(touched):
+            # A UV map made only for a projection that did not happen (or for a mesh it skipped) goes again.
+            for m in touched:
+                if m.obj.data in without_uvs and m.bm.loops.layers.uv.active is not None:
+                    m.bm.loops.layers.uv.remove(m.bm.loops.layers.uv.active)
+                    bmesh.update_edit_mesh(m.obj.data)
+        drop_new_uv_maps([m for m in everything if m not in data])
         if not data:
             raise ValueError("Show a mesh with a UV map in the UV Editor")
         mode = None if viewport else selection_mode(context)
-        project(context, data, mode, action, maya_axis, viewport=viewport, whole_objects=was_object)
-        if settings.mapping_engine == 'AUTO' and action in {'CAMERA', 'NORMAL'} and maya_mapping.find_mayapy():
-            return "Used Blender projection. This Maya command requires a Maya viewport"
+        try:
+            project(context, data, mode, action, maya_axis, viewport=viewport, whole_objects=was_object)
+        except Exception:
+            drop_new_uv_maps(data)
+            raise
 
 
 def cut_sew(context, data, mode, action):
@@ -473,6 +472,19 @@ def run(context, action, arg=0, x=0.0, y=0.0):
     if action == 'CHECKER':
         toggle_checker(context)
         return
+    if action == 'DISPLAY_IMAGE':
+        # Maya Display Image: hide the texture behind the UVs and bring it back.
+        space = context.space_data
+        if space is None or space.type != 'IMAGE_EDITOR':
+            raise ValueError("Open the UV Editor")
+        key = ('image', space.as_pointer())
+        if space.image is not None:
+            _LAST_IMAGE[key] = space.image.session_uid  # survives renaming the image
+            space.image = None
+        else:
+            uid = _LAST_IMAGE.pop(key, None)
+            space.image = next((i for i in bpy.data.images if i.session_uid == uid), None)
+        return
     if action == 'PIVOT_EDIT':
         if not s.custom_anchor_active and not s.pivot_manual:
             m = meshes(context)
@@ -513,6 +525,35 @@ def run(context, action, arg=0, x=0.0, y=0.0):
         choose(context, data, mode, action)
     elif action in TYPES:
         choose_type(context, data, mode, action)
+    elif action == 'DELETE_UVS':
+        # Maya removes the texture coordinates of the faces; here they collapse to 0, 0, which the
+        # toolkit treats as unmapped (Select Unmapped Faces finds them again).
+        faces = {m: m.chosen_faces(mode) for m in data}
+        if not any(faces.values()):
+            raise ValueError("Select faces, or components of the faces whose UVs to delete")
+        for m, picked in faces.items():
+            for f in picked:
+                for l in f.loops:
+                    l[m.layer].uv = (0.0, 0.0)
+            m.flush()
+    elif action == 'MAP_BORDER':
+        # Map UV Border: each selected shell's border goes to the edges of 0-1, the inside follows.
+        results, skipped = [], 0
+        for m in data:
+            for index in m.selected_islands(mode):
+                try:
+                    results.append((m, edit.square_patch(m, m.islands[index][0], (), s.iterations)))
+                except ValueError:
+                    skipped += 1  # needs one closed border with at least four UVs
+        if not results:
+            raise ValueError("Select UVs on shells with one closed border of four or more UVs")
+        message = (f"Skipped {skipped} shells without one closed border of four or more UVs" if skipped else None)
+        for m, values in results:
+            for l, point in values.items():
+                l[m.layer].uv = point
+        for m in {m for m, _ in results}:
+            m.flush()
+        return message
     elif action in {'PIN', 'UNPIN', 'UNPIN_ALL', 'INVERT_PIN'}:
         for m in data:
             nodes = m.nodes if action in {'INVERT_PIN', 'UNPIN_ALL'} else m.chosen_nodes(mode)
@@ -704,11 +745,6 @@ class UVW_OT_command(bpy.types.Operator):
         self.layout.label(text=ACTION_LABELS.get(self.action, self.bl_label))
         settings = context.scene.uv_workbench
         fields = ACTION_OPTIONS.get(self.action, ())
-        if self.action in MAPPING:
-            self.layout.prop(settings, "mapping_engine")
-            if self.action in maya_mapping.NATIVE_ACTIONS and settings.mapping_engine != 'BLENDER':
-                if settings.mapping_engine == 'MAYA' or maya_mapping.find_mayapy():
-                    fields = MAYA_OPTIONS.get(self.action, ())
         for name in fields:
             self.layout.prop(settings, name)
 
