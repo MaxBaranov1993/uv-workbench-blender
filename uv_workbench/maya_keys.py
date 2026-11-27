@@ -13,8 +13,8 @@ import bpy
 from bpy.props import StringProperty
 
 SMOOTH_MODIFIER = "Maya Smooth Preview"
-_SNAP_STATE = {}
-_PIVOT_STATE = {}
+_PREVIEW_STATE = "_uvw_smooth_preview"
+_HOLDS = {}
 
 
 def call(idname, invoke=True, **props):
@@ -32,67 +32,100 @@ def enabled(context):
 
 # ------------------------------------------------------------------ actions
 
-UV_SNAP = {'INCREMENT': 'GRID', 'EDGE': 'VERTEX', 'VERTEX': 'VERTEX'}
+SNAP_KEYS = {'X': 'INCREMENT', 'C': 'EDGE', 'V': 'VERTEX'}
+UV_SNAP = {'X': 'GRID', 'C': 'VERTEX', 'V': 'VERTEX'}
 
 
-def snap_on(context, element):
-    """Maya X / C / V: snapping while the key is held."""
-    tools = context.tool_settings
-    if context.area and context.area.ui_type == 'UV':
-        # The UV Editor has its own snapping settings (grid / vertex, no edges).
-        if not _SNAP_STATE:
-            _SNAP_STATE.update(uv=True, use=tools.use_snap_uv, elements=set(tools.snap_uv_element))
-        tools.snap_uv_element = {UV_SNAP[element]}
-        tools.use_snap_uv = True
-        return
-    if not _SNAP_STATE:
-        _SNAP_STATE.update(use=tools.use_snap, elements=set(tools.snap_elements),
-                           absolute=tools.use_snap_grid_absolute)
-    tools.snap_elements = {element}
-    if element == 'INCREMENT':
-        tools.use_snap_grid_absolute = True
-    tools.use_snap = True
+class HeldKeys:
+    def __init__(self, scene):
+        self.scene = scene
+        self.tools = scene.tool_settings
+        self.held = {}
+        self.original = {}
+
+    def press(self, key, uv=False):
+        if key in self.held:
+            return
+        if key == 'D':
+            values = {'use_transform_data_origin': True}
+        elif uv:
+            values = {'use_snap_uv': True, 'snap_uv_element': {UV_SNAP[key]}}
+        else:
+            values = {'use_snap': True, 'snap_elements': {SNAP_KEYS[key]}}
+            if key == 'X':
+                values['use_snap_grid_absolute'] = True
+        for prop in values:
+            if prop not in self.original:
+                self.original[prop] = getattr(self.tools, prop)
+        self.held[key] = values
+        self.apply()
+
+    def release(self, key):
+        if self.held.pop(key, None) is not None:
+            self.apply()
+
+    def apply(self):
+        current = {}
+        for values in self.held.values():
+            current.update(values)
+        for prop, original in tuple(self.original.items()):
+            setattr(self.tools, prop, current.get(prop, original))
+            if prop not in current:
+                del self.original[prop]
+
+    def restore(self):
+        self.held.clear()
+        try:
+            self.apply()
+        except ReferenceError:
+            self.original.clear()
 
 
-def snap_off(context):
-    tools = context.tool_settings
-    if _SNAP_STATE.get('uv'):
-        tools.use_snap_uv = _SNAP_STATE['use']
-        tools.snap_uv_element = _SNAP_STATE['elements'] or {'INCREMENT'}
-        _SNAP_STATE.clear()
-    elif _SNAP_STATE:
-        tools.use_snap = _SNAP_STATE['use']
-        tools.snap_elements = _SNAP_STATE['elements'] or {'INCREMENT'}
-        tools.use_snap_grid_absolute = _SNAP_STATE['absolute']
-        _SNAP_STATE.clear()
+def restore_holds(scene=None):
+    for window, hold in tuple(_HOLDS.items()):
+        if scene is None or scene == hold.scene:
+            hold.restore()
+            _HOLDS.pop(window, None)
 
 
-def pivot_edit(context, state):
-    """Maya D (hold): move the pivot. Blender: transform only the origins while held."""
-    tools = context.tool_settings
-    if state:
-        _PIVOT_STATE.setdefault('value', tools.use_transform_data_origin)
-        tools.use_transform_data_origin = True
-    else:
-        tools.use_transform_data_origin = _PIVOT_STATE.pop('value', False)
+def hotkeys_changed(settings):
+    if not settings.navigation_hotkeys:
+        restore_holds(settings.id_data)
 
 
 def smooth_preview(context, level):
     """Maya 1 / 2 / 3: smooth mesh preview off / with cage / on."""
     objects = [o for o in context.selected_objects if o.type == 'MESH'] or (
         [context.active_object] if context.active_object and context.active_object.type == 'MESH' else [])
+    objects = [o for o in objects if o.is_editable]
     if not objects:
-        raise ValueError("Select a mesh")
+        raise ValueError("Select an editable mesh")
     for obj in objects:
-        modifier = obj.modifiers.get(SMOOTH_MODIFIER)
+        state = obj.get(_PREVIEW_STATE)
+        if state is None:
+            # 1.5.4 identified its preview by name and cleared the cage on key 1.
+            modifier = obj.modifiers.get(SMOOTH_MODIFIER)
+            if modifier and modifier.type != 'SUBSURF':
+                modifier = None
+        else:
+            modifier = next((m for m in obj.modifiers
+                             if m.type == 'SUBSURF' and m.persistent_uid == state[0]), None)
+        legacy_preview = state is None and modifier is not None
         if level == 1:
-            if modifier:
+            if modifier is not None:
                 obj.modifiers.remove(modifier)
-            obj.show_wire = False
+            if legacy_preview or (state is not None and state[0] != -1):
+                obj.show_wire = bool(state[1]) if state is not None else False
+            # A migrated object must never adopt another modifier by name.
+            obj[_PREVIEW_STATE] = (-1, int(obj.show_wire))
             continue
         if modifier is None:
             modifier = obj.modifiers.new(SMOOTH_MODIFIER, 'SUBSURF')
-            modifier.levels = modifier.render_levels = 2
+            modifier.levels = 2
+        if state is None or modifier.persistent_uid != state[0]:
+            original_wire = obj.show_wire if state is None or state[0] == -1 else state[1]
+            obj[_PREVIEW_STATE] = (modifier.persistent_uid, 0 if legacy_preview else int(original_wire))
+        modifier.show_render = False
         modifier.show_viewport = True
         modifier.show_on_cage = False
         obj.show_wire = level == 2
@@ -131,7 +164,7 @@ def group(context):
 
 
 def smart_delete(context, with_vertices=False):
-    """Maya Delete: dissolve vertices / edges, delete faces. Ctrl+Delete also removes the edges' vertices."""
+    """Dissolve vertices or edges, or delete faces. Ctrl+Delete also dissolves eligible vertices."""
     if context.mode != 'EDIT_MESH':
         return call('object.delete', invoke=False)
     vertex, edge, face = context.tool_settings.mesh_select_mode
@@ -163,11 +196,15 @@ def gizmo_size(context, step):
     view.gizmo_size = max(10, min(200, view.gizmo_size + step))
 
 
-def component(context, mode, convert=False):
+def component(context, mode, convert=False, event=None):
     obj = context.edit_object or context.active_object
     if obj is None or obj.type != 'MESH':
         raise ValueError("Select a mesh")
-    return call('uv_workbench.marking_action', invoke=False, action='CONVERT' if convert else 'MODE', mode=mode)
+    props = {}
+    if event is not None:
+        props['mouse'] = (event.mouse_region_x, event.mouse_region_y)
+    return call('uv_workbench.marking_action', invoke=False, action='CONVERT' if convert else 'MODE',
+                mode=mode, from_hotkey=True, **props)
 
 
 def toggle_component(context):
@@ -187,9 +224,6 @@ def select(context, action):
 UNDOABLE = {'GROUP', 'SMOOTH_1', 'SMOOTH_2', 'SMOOTH_3', 'GROW_LOOP', 'SHRINK_LOOP'}
 
 ACTIONS = {
-    'SNAP_GRID': lambda c: snap_on(c, 'INCREMENT'), 'SNAP_CURVE': lambda c: snap_on(c, 'EDGE'),
-    'SNAP_POINT': lambda c: snap_on(c, 'VERTEX'), 'SNAP_OFF': snap_off,
-    'PIVOT_ON': lambda c: pivot_edit(c, True), 'PIVOT_OFF': lambda c: pivot_edit(c, False),
     'SMOOTH_1': lambda c: smooth_preview(c, 1), 'SMOOTH_2': lambda c: smooth_preview(c, 2),
     'SMOOTH_3': lambda c: smooth_preview(c, 3),
     'WIRE': lambda c: shading(c, 'WIREFRAME'), 'SHADED': lambda c: shading(c, 'SOLID'),
@@ -230,7 +264,8 @@ class UVW_OT_maya_key(bpy.types.Operator):
     bl_label = "Maya Hotkey"
     # No 'UNDO' flag: an undo step pushed after Z / Shift+Z would wipe the redo history, and navigation
     # must never add undo steps. Called operators push their own steps; Python-only edits push one below.
-    bl_options = {'INTERNAL'}
+    # Observe key releases before Blender's native transform can consume them.
+    bl_options = {'INTERNAL', 'MODAL_PRIORITY'}
     action: StringProperty(options={'SKIP_SAVE'})
     op: StringProperty(options={'SKIP_SAVE'})
     props: StringProperty(default="{}", options={'SKIP_SAVE'})
@@ -245,6 +280,10 @@ class UVW_OT_maya_key(bpy.types.Operator):
 
     def invoke(self, context, event):
         try:
+            if self.action == 'HOLD':
+                if event is None:
+                    return {'CANCELLED'}
+                return self.start_hold(context, event)
             if self.op in DEFERRED:
                 # Rebuilding the screen from inside this key handler frees the area Blender is still
                 # dispatching to (Space twice crashed Blender 5.3). Run it on the next tick instead.
@@ -255,8 +294,7 @@ class UVW_OT_maya_key(bpy.types.Operator):
                 return {'FINISHED'} if 'RUNNING_MODAL' in result else result
             if self.action.startswith('MODE_') or self.action.startswith('CONVERT_'):
                 kind, mode = self.action.split('_', 1)
-                component(context, mode, kind == 'CONVERT')
-                return {'FINISHED'}
+                return component(context, mode, kind == 'CONVERT', event)
             ACTIONS[self.action](context)
             if self.action in UNDOABLE:
                 bpy.ops.ed.undo_push(message=f"Maya {self.action.replace('_', ' ').title()}")
@@ -264,6 +302,37 @@ class UVW_OT_maya_key(bpy.types.Operator):
             self.report({'WARNING'}, str(error).strip().splitlines()[-1])
             return {'CANCELLED'}
         return {'FINISHED'}
+
+    def start_hold(self, context, event):
+        window = context.window.as_pointer()
+        hold = _HOLDS.get(window)
+        if hold is not None and hold.scene == context.scene:
+            hold.press(event.type, context.area.ui_type == 'UV')
+            return {'FINISHED'}
+        if hold is not None:
+            hold.restore()
+        self._window = window
+        self._hold = _HOLDS[window] = HeldKeys(context.scene)
+        self._hold.press(event.type, context.area.ui_type == 'UV')
+        context.window_manager.modal_handler_add(self)
+        return {'RUNNING_MODAL'}
+
+    def modal(self, context, event):
+        if (_HOLDS.get(self._window) is not self._hold or context.scene != self._hold.scene
+                or event.type == 'WINDOW_DEACTIVATE'):
+            self.cancel(context)
+            return {'FINISHED', 'PASS_THROUGH'}
+        if event.value == 'RELEASE':
+            self._hold.release(event.type)
+            if not self._hold.held:
+                self.cancel(context)
+                return {'FINISHED', 'PASS_THROUGH'}
+        return {'PASS_THROUGH'}
+
+    def cancel(self, context):
+        self._hold.restore()
+        if _HOLDS.get(self._window) is self._hold:
+            del _HOLDS[self._window]
 
     def execute(self, context):
         return self.invoke(context, None)
@@ -316,9 +385,8 @@ def register_keymaps(config, items):
         bind(items, keymap, 'A', action='SELECT_ALL', ctrl=True, shift=True)
         bind(items, keymap, 'B', action='SOFT')
         # Hold X / C / V: snap to grid / edge (curve) / vertex (point)
-        for key, action in (('X', 'SNAP_GRID'), ('C', 'SNAP_CURVE'), ('V', 'SNAP_POINT')):
-            bind(items, keymap, key, action=action)
-            bind(items, keymap, key, 'RELEASE', action='SNAP_OFF')
+        for key in SNAP_KEYS:
+            bind(items, keymap, key, action='HOLD')
         # Isolate: Shift+I like Maya (Ctrl+1 and Shift+1 are bound in __init__)
         bind(items, keymap, 'I', op='uv_workbench.isolate', props={'from_hotkey': True}, shift=True)
 
@@ -337,8 +405,7 @@ def register_keymaps(config, items):
             for key in digits(n):
                 bind(items, keymap, key, action=action)
         # Hold D: edit pivot (transform origins only)
-        bind(items, keymap, 'D', action='PIVOT_ON')
-        bind(items, keymap, 'D', 'RELEASE', action='PIVOT_OFF')
+        bind(items, keymap, 'D', action='HOLD')
         # Duplicate, maximize, playback, manipulator size, modeling tools
         bind(items, keymap, 'SPACE', op='screen.screen_full_area')
         bind(items, keymap, 'V', op='screen.animation_play', alt=True)
@@ -347,8 +414,8 @@ def register_keymaps(config, items):
             bind(items, keymap, key, action='GIZMO_DOWN')
         for key in ('EQUAL',) + (('NUMPAD_PLUS',) if numpad else ()):
             bind(items, keymap, key, action='GIZMO_UP')
-        bind(items, keymap, 'A', op='uv_workbench.marking_action', props={'action': 'PROPERTIES', 'mode': 'OBJECT'},
-             ctrl=True)
+        bind(items, keymap, 'A', op='uv_workbench.marking_action',
+             props={'action': 'PROPERTIES', 'mode': 'OBJECT', 'from_hotkey': True}, ctrl=True)
 
     # Object Mode: Ctrl+D / Cmd+D duplicate in place, Ctrl+G group, P / Shift+P parent, H family
     for mod in ({'ctrl': True}, {'oskey': True}):

@@ -4,6 +4,7 @@ Run with: Blender --background --factory-startup --python-exit-code 1 --python t
 """
 
 from pathlib import Path
+import json
 import sys
 
 import bpy
@@ -121,7 +122,9 @@ def run():
 
     kc = context.window_manager.keyconfigs.addon
     for name, op in (("Object Mode", "object.select_all"), ("Mesh", "mesh.select_all"), ("UV Editor", "uv.select_all")):
-        assert any(k.idname == op and k.type == 'A' and k.oskey for k in kc.keymaps[name].keymap_items), name
+        assert any(k.idname == 'uv_workbench.maya_key' and k.type == 'A' and k.oskey
+                   and k.properties.op == op and json.loads(k.properties.props) == {'action': 'SELECT'}
+                   for k in kc.keymaps[name].keymap_items), name
     print("PASS Cmd+A selects all in Object Mode, Edit Mode and the UV Editor", flush=True)
 
 

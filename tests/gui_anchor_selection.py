@@ -3,6 +3,7 @@
 Run: Blender --factory-startup --enable-event-simulate --python tests/gui_anchor_selection.py -- OUTPUT_DIR
 """
 
+import os
 from pathlib import Path
 import sys
 import traceback
@@ -87,11 +88,32 @@ def radial_point(key):
     return Vector((r.x + box.x + box.w / 2, r.y + box.y + box.h / 2))
 
 
+def check_selection(label):
+    selected = count()
+    log(label, "selected after", selected)
+    assert selected == STATE['initial_selection'], label
+
+
+def check_action(mode, submenu, key):
+    settings = bpy.context.scene.uv_workbench
+    check_selection(f"{mode} {submenu} {key}")
+    if submenu == "Anchor Point":
+        assert settings.pivot_anchor == {'SW': 0, 'NE': 8}[key], (mode, key, settings.pivot_anchor)
+    elif key == 'N':
+        assert tuple(settings.origin_uv) != (0.0, 0.0), mode
+    else:
+        assert settings.pivot_manual, mode
+
+
 def steps():
     yield setup, .8
     yield (lambda: ev('MOUSEMOVE', 'NOTHING', (200, 200))), .1
     yield (lambda: ev('ESC', 'PRESS', (200, 200))), .5
-    yield (lambda: log("selected at start", count())), .1
+    def initial_selection():
+        STATE['initial_selection'] = count()
+        assert STATE['initial_selection'] > 0, "The fixture must start with selected UVs"
+        log("selected at start", STATE['initial_selection'])
+    yield initial_selection, .1
     for mode in ('CLICK', 'DRAG'):
         for submenu, key in (("Anchor Point", 'SW'), ("Origin", 'N'), ("Origin", 'S'), ("Anchor Point", 'NE')):
             yield (lambda: ev('MOUSEMOVE', 'NOTHING', STATE['press'])), .2
@@ -109,9 +131,7 @@ def steps():
                 yield (lambda: ev('LEFTMOUSE', 'RELEASE', STATE['target'])), .5
             else:
                 yield (lambda: ev('RIGHTMOUSE', 'RELEASE', STATE['target'])), .5
-            yield (lambda m=mode, s=submenu, k=key: log(m, s, k, "selected after", count(),
-                                                        "anchor", bpy.context.scene.uv_workbench.pivot_anchor,
-                                                        "origin", tuple(round(v, 3) for v in bpy.context.scene.uv_workbench.origin_uv))), .2
+            yield (lambda m=mode, s=submenu, k=key: check_action(m, s, k)), .2
     # Click away from a posted menu: the menu closes and the UV selection must stay.
     yield (lambda: ev('MOUSEMOVE', 'NOTHING', STATE['press'])), .2
     yield (lambda: ev('RIGHTMOUSE', 'PRESS', STATE['press'])), .1
@@ -119,7 +139,7 @@ def steps():
     yield (lambda: ev('MOUSEMOVE', 'NOTHING', STATE['press'] + Vector((4, 300)))), .2
     yield (lambda: ev('LEFTMOUSE', 'PRESS', STATE['press'] + Vector((4, 300)))), .1
     yield (lambda: ev('LEFTMOUSE', 'RELEASE', STATE['press'] + Vector((4, 300)))), .4
-    yield (lambda: log("CLICK AWAY selected after", count())), .1
+    yield (lambda: check_selection("CLICK AWAY")), .1
     yield (lambda: bpy.ops.wm.quit_blender()), .1
 
 
@@ -135,8 +155,7 @@ def tick():
         return None
     except Exception:
         log("ERROR", traceback.format_exc())
-        bpy.ops.wm.quit_blender()
-        return None
+        os._exit(1)  # Blender timers do not propagate exceptions to the process exit code.
 
 
 bpy.app.timers.register(tick, first_interval=1.5)

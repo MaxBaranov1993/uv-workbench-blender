@@ -426,6 +426,7 @@ def object_tools(context):
             Item("Intersection", c('uv_workbench.model', action='BOOLEAN', operation='INTERSECT'))])), DIVIDER,
         edit_op("Cleanup...", 'mesh.delete_loose', select_all=True), tool("Connect Tool", 'builtin.loop_cut'),
         model("Quad Draw Tool", 'QUAD_DRAW'), DIVIDER,
+        sub("Mapping", mapping_3d),
         sub("Polygon Display", polygon_display('OBJECT')),
     ])
 
@@ -454,6 +455,7 @@ def face_tools(context):
         op("Duplicate Face", 'mesh.duplicate_move', invoke=True),
         op("Transform Component", 'transform.translate', invoke=True),
         tool("Connect Tool", 'builtin.loop_cut'), model("Target Weld Tool", 'TARGET_WELD'), DIVIDER,
+        sub("Mapping", mapping_3d),
         sub("Polygon Display", polygon_display('FACE')),
     ])
 
@@ -484,6 +486,7 @@ def edge_tools(context):
         op("Fill Hole", 'mesh.fill_holes', sides=0), DIVIDER,
         model("Connect Components", 'CONNECT'), op("Detach Components", 'mesh.edge_split', type='EDGE'),
         op("Transform Component", 'transform.translate', invoke=True), tool("Connect Tool", 'builtin.loop_cut'), DIVIDER,
+        sub("Mapping", mapping_3d),
         sub("Polygon Display", polygon_display('EDGE')),
     ])
 
@@ -510,16 +513,27 @@ def vertex_tools(context):
         model("Connect Components", 'CONNECT'), op("Detach Components", 'mesh.edge_split', type='VERT'),
         op("Transform Component", 'transform.translate', invoke=True), tool("Connect Tool", 'builtin.loop_cut'), DIVIDER,
         circularize(), DIVIDER,
+        sub("Mapping", mapping_3d),
         sub("Polygon Display", polygon_display('VERTEX')),
     ])
 
 
-def mapping_3d():
-    # contextPolyToolsUVMappingMM.mel
-    return Menu({'N': uv("Planar", 'PLANAR'), 'NE': uv("Normal-Based", 'NORMAL'), 'E': uv("Camera-Based", 'CAMERA'),
-                 'SE': uv("Cylindrical", 'CYLINDER'), 'S': uv("Best Plane", 'BEST_PLANE'),
-                 'SW': uv("Spherical", 'SPHERE'), 'W': uv("Contour Stretch", 'CONTOUR'),
-                 'NW': uv("Automatic", 'AUTOMATIC')})
+def mapping_3d(_context):
+    def projection(label, action, options=True):
+        return Item(label, run=lambda c: call('uv_workbench.command', action=action),
+                    option=(lambda c: call('uv_workbench.command', True, action=action, options=True))
+                    if options else None)
+
+    return Menu(linear=[
+        projection("Planar Map X", 'PLANAR_X', False),
+        projection("Planar Map Y", 'PLANAR_Y', False),
+        projection("Planar Map Z", 'PLANAR_Z', False),
+        projection("Planar Map", 'PLANAR'), DIVIDER,
+        projection("Cylindrical Map", 'CYLINDER'), projection("Spherical Map", 'SPHERE'), DIVIDER,
+        projection("Automatic Map", 'AUTOMATIC'),
+        projection("Camera-Based Map", 'CAMERA'), projection("Normal-Based Map", 'NORMAL'), DIVIDER,
+        projection("Best Plane", 'BEST_PLANE'), projection("Contour Stretch", 'CONTOUR'),
+    ])
 
 
 def uv_3d_tail():
@@ -529,7 +543,7 @@ def uv_3d_tail():
 
 def uv_tools_3d(context):
     return Menu({
-        'N': sub("Mapping", mapping_3d()), 'NE': uv_tool("3D Grab UV Tool", 'GRAB'),
+        'N': sub("Mapping", mapping_3d), 'NE': uv_tool("3D Grab UV Tool", 'GRAB'),
         'E': uv("Sew UVs", 'SEW'), 'SE': uv("Create UV Shell", 'SHELL'),
         'S': uv_native("Merge UVs", 'remove_doubles'), 'W': uv("Cut UVs", 'CUT'),
         'NW': uv_tool("3D Cut and Sew UV Tool", 'CUT'),
@@ -538,7 +552,7 @@ def uv_tools_3d(context):
 
 def shell_tools_3d(context):
     return Menu({
-        'N': sub("Mapping", mapping_3d()), 'NE': uv_tool("3D Grab UV Tool", 'GRAB'),
+        'N': sub("Mapping", mapping_3d), 'NE': uv_tool("3D Grab UV Tool", 'GRAB'),
         'E': uv("Optimize", 'OPTIMIZE'), 'SE': uv("Flip", 'FLIP'), 'S': uv("Auto Seams", 'AUTO_SEAMS'),
         'SW': uv("Layout", 'LAYOUT'), 'W': uv("Unfold", 'UNFOLD'), 'NW': uv_tool("3D Cut and Sew UV Tool", 'CUT'),
     }, uv_3d_tail()[1:])

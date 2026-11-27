@@ -16,14 +16,41 @@ class UVW_Preset(bpy.types.PropertyGroup):
     value: FloatProperty()
 
 
+def update_navigation_hotkeys(settings, context):
+    from .maya_keys import hotkeys_changed
+    hotkeys_changed(settings)
+
+
+def keyboard_profile_get(settings):
+    return int(settings.navigation_hotkeys)
+
+
+def keyboard_profile_set(settings, value):
+    settings.navigation_hotkeys = bool(value)
+
+
+def update_shelf(_settings, context):
+    if context.screen:
+        for area in context.screen.areas:
+            if area.ui_type in {'VIEW_3D', 'UV'}:
+                area.tag_redraw()
+
+
 class UVW_Settings(bpy.types.PropertyGroup):
-    navigation_hotkeys: BoolProperty(name="Maya Hotkeys", default=True,
+    navigation_hotkeys: BoolProperty(name="Maya Hotkeys", default=True, update=update_navigation_hotkeys,
                                      description="Maya 2026 hotkeys (Alt navigation, F frame, Ctrl+1 isolate, Q/W, "
                                                  "Z undo, F8-F12, 1-7 display, X/C/V snapping…). Blender's G/R/S, E, A "
                                                  "and L stay. Off: every key goes back to Blender")
 
+    keyboard_profile: EnumProperty(name="Keyboard Profile", items=(
+        ('WORKBENCH', "UV Workbench Only", "Use Blender's keyboard shortcuts with Workbench panels and menus", 0),
+        ('HYBRID', "Maya Hybrid", "Use the current Maya-style keys alongside Blender's G/R/S, E, A and L", 1),
+    ), get=keyboard_profile_get, set=keyboard_profile_set)
+
     marking_enabled: BoolProperty(name="Right-click Marking Menus", default=True,
                                   description="Use Workbench marking gestures in the 3D View and UV Editor")
+    shelf_enabled: BoolProperty(name="Workbench Shelf", default=True, update=update_shelf,
+                                 description="Show modeling shortcuts in the upper editor tool header")
     marking_component: StringProperty(options={'SKIP_SAVE'})
     uv_corner_mode: BoolProperty(options={'SKIP_SAVE'})
     corner_saved_sync: BoolProperty(options={'SKIP_SAVE'})
@@ -62,7 +89,13 @@ class UVW_Settings(bpy.types.PropertyGroup):
         return self.curve_tree.nodes[0].mapping
 
     pivot_source: EnumProperty(name="Pivot Source", items=options(('SELECTION', 'Selection'), ('AREA', 'UV Area')))
+    d_point_target: EnumProperty(name="Hold D Edits", items=(
+        ('ANCHOR', "Anchor Point", "Drag the anchor used for UV rotation and scaling"),
+        ('ORIGIN', "Origin", "Drag the reference point used by Move to Origin"),
+    ), default='ANCHOR')
     pivot_anchor: IntProperty(default=-1, min=-1, max=8)
+    custom_anchor_active: BoolProperty()
+    custom_anchor_uv: FloatVectorProperty(size=2)
     pivot_manual: BoolProperty()
     pivot_uv: FloatVectorProperty(name="Pivot UV", size=2, default=(.5, .5), precision=4)
     origin_uv: FloatVectorProperty(name="Origin", size=2, default=(0.0, 0.0), precision=4,
@@ -99,6 +132,24 @@ class UVW_Settings(bpy.types.PropertyGroup):
     texel_density: FloatProperty(name="Texel Density (px/unit)", default=128, min=.000001, precision=4)
     map_size: IntProperty(name="Map Size", default=512, min=1, max=65536)
     presets: CollectionProperty(type=UVW_Preset)
+    qa_tile_source: EnumProperty(name="Allowed Tiles", items=(
+        ('SINGLE', "Single Tile", "Require each island to fit inside this UDIM tile"),
+        ('IMAGE', "Image UDIMs", "Use the tiles of the active tiled image, or 1001 for a regular image"),
+    ), default='IMAGE')
+    qa_tile: IntProperty(name="UDIM Tile", default=1001, min=1001, max=2000)
+    qa_density_tolerance: FloatProperty(name="Tolerance (%)", default=10, min=0, max=100, precision=1)
+
+    mapping_engine: EnumProperty(name="Mapping Engine", items=(
+        ('AUTO', "Auto (Maya if installed)", "Use installed Maya for supported projections. Shelf edge tools run locally"),
+        ('MAYA', "Maya", "Require Autodesk Maya for supported projections and shelf edge tools"),
+        ('BLENDER', "Blender", "Use local Blender projections and shelf edge tools"),
+    ), default='AUTO')
+    maya_planar_axis: EnumProperty(name="Maya Planar Direction", items=options(
+        ('X', 'X'), ('Y', 'Y'), ('Z', 'Z'), ('B', 'Best Plane')), default='X')
+    maya_keep_image_ratio: BoolProperty(name="Keep Image Ratio")
+    maya_auto_planes: EnumProperty(name="Projection Planes", items=options(
+        ('4', '4'), ('5', '5'), ('6', '6'), ('8', '8'), ('12', '12')), default='6')
+    maya_auto_spacing: FloatProperty(name="Spacing (%)", default=.2, min=0, max=5)
 
     projection_axis: EnumProperty(name="Projection Axis", items=options(
         ('AUTO', 'Auto'), ('X', 'X'), ('Y', 'Y'), ('Z', 'Z')))
@@ -150,6 +201,8 @@ class UVW_Settings(bpy.types.PropertyGroup):
         ('PIXEL', 'Pixel Distance'), ('U', 'U Distance'), ('V', 'V Distance'), ('ANGLE', 'Angle Between')))
     measurement: FloatProperty(name="Measurement", precision=5)
     brush_radius: IntProperty(name="Brush Radius (px)", default=38, min=2, max=400)
+    paint_select_radius: IntProperty(name="Tab Paint Radius (px)", default=12, min=2, max=200,
+                                     description="Brush size of Maya drag selection (hold Tab and drag)")
     brush_strength: FloatProperty(name="Brush Strength", default=.45, min=.01, max=1, subtype='FACTOR')
     lattice_u: IntProperty(name="Lattice U", default=3, min=2, max=10)
     lattice_v: IntProperty(name="Lattice V", default=3, min=2, max=10)

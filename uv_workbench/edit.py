@@ -364,8 +364,7 @@ def rotated(co, center, angle, scale=1.0):
     return center + Vector((c * x - s * y, s * x + c * y))
 
 
-def projection(mesh, mode, action, settings, camera_project=None):
-    faces = mesh.chosen_faces(mode)
+def projection(mesh, action, settings, camera_project=None, *, faces, maya_axis=None):
     if not faces:
         return False
     loops = [l for f in faces for l in f.loops]
@@ -373,7 +372,10 @@ def projection(mesh, mode, action, settings, camera_project=None):
     if normal.length_squared < EPSILON:
         normal = max(faces, key=lambda f: f.calc_area()).normal.copy()
     axis = settings.projection_axis
-    if action == 'BEST_PLANE':
+    if maya_axis:
+        # Convert Maya's +X, +Y, +Z to Blender's +X, +Z, -Y.
+        normal = Vector({'x': (1, 0, 0), 'y': (0, 0, 1), 'z': (0, -1, 0)}[maya_axis])
+    elif action == 'BEST_PLANE':
         import numpy as np
         vertices = tuple({l.vert for l in loops})
         if len(vertices) >= 3:
@@ -395,9 +397,15 @@ def projection(mesh, mode, action, settings, camera_project=None):
     if action == 'CAMERA':
         values = {l: camera_project(mesh.obj.matrix_world @ l.vert.co) for l in loops}
     else:
-        values = {l: Vector((l.vert.co.dot(horizontal), l.vert.co.dot(vertical))) for l in loops}
+        if maya_axis:
+            matrix = mesh.obj.matrix_world
+            coords = (matrix @ l.vert.co for l in loops)
+        else:
+            coords = (l.vert.co for l in loops)
+        values = {l: Vector((co.dot(horizontal), co.dot(vertical))) for l, co in zip(loops, coords)}
         raw = bounds(values.values())
-        values = {l: normalize(value, raw, keep_aspect=settings.projection_keep_aspect) for l, value in values.items()}
+        keep_aspect = not maya_axis and settings.projection_keep_aspect
+        values = {l: normalize(value, raw, keep_aspect=keep_aspect) for l, value in values.items()}
     for loop, point in values.items():
         loop[mesh.layer].uv = point
     mesh.flush()

@@ -1,6 +1,7 @@
 """Edit-mode UV topology and selection. A UV vertex is a connected corner fan."""
 
 from collections import defaultdict
+from contextlib import contextmanager
 from mathutils import Vector
 from mathutils.kdtree import KDTree
 
@@ -82,13 +83,13 @@ def set_mode(context, mode):
 
 
 class UVTopology:
-    def __init__(self, context, obj, create=False):
+    def __init__(self, context, obj, create=False, include_unselected=False):
         self.obj = obj
         self.bm = bmesh.from_edit_mesh(obj.data)
         self.layer = self.bm.loops.layers.uv.active
         self.sync = context.tool_settings.use_uv_select_sync
         self.all_faces = tuple(f for f in self.bm.faces if not f.hide)
-        self.faces = tuple(f for f in self.all_faces if self.sync or f.select)
+        self.faces = tuple(f for f in self.all_faces if self.sync or include_unselected or f.select)
         if not self.layer and create and self.faces:
             self.layer = self.bm.loops.layers.uv.verify()
         self.nodes = {}
@@ -104,7 +105,7 @@ class UVTopology:
         self.anchors = {}
         if self.layer is None:
             return
-        if self.sync and not self.bm.uv_select_sync_valid:
+        if self.sync and not include_unselected and not self.bm.uv_select_sync_valid:
             self.bm.uv_select_sync_from_mesh()
         corners = [l for f in self.faces for l in f.loops]
         links = defaultdict(list)
@@ -446,8 +447,77 @@ class UVTopology:
         return [i for i, (_, group) in enumerate(self.islands) if nodes & group]
 
 
-def meshes(context, create=False):
-    return [mesh for obj in edit_objects(context) if (mesh := UVTopology(context, obj, create)).layer]
+def meshes(context, create=False, *, include_unselected=False):
+    return [mesh for obj in edit_objects(context)
+            if (mesh := UVTopology(context, obj, create, include_unselected)).layer]
+
+
+@contextmanager
+def projection_edit_mode(context):
+    if context.mode != 'OBJECT':
+        yield
+        return
+
+    # Entering Edit Mode can flush stored component flags to its current select mode.
+    mode = tuple(context.tool_settings.mesh_select_mode)
+    objects = {*context.selected_editable_objects, context.active_object}
+    data = {obj.data for obj in objects if obj and obj.type == 'MESH'}
+    saved = []
+    for mesh in data:
+        for domain in ('vertices', 'edges', 'polygons'):
+            elements = getattr(mesh, domain)
+            flags = bytearray(len(elements))
+            elements.foreach_get('select', flags)
+            saved.append((mesh, domain, flags))
+    try:
+        bpy.ops.object.mode_set(mode='EDIT')
+        yield
+    finally:
+        if context.mode == 'EDIT_MESH':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        if tuple(context.tool_settings.mesh_select_mode) != mode:
+            context.tool_settings.mesh_select_mode = mode
+        for mesh, domain, flags in saved:
+            elements = getattr(mesh, domain)
+            current = bytearray(len(elements))
+            elements.foreach_get('select', current)
+            if current != flags:
+                elements.foreach_set('select', flags)
+
+
+@contextmanager
+def temporary_mesh_faces(targets):
+    """Set the mesh face flags expected by native projections, then restore component selection."""
+    saved = []
+    try:
+        for mesh, faces in targets.items():
+            bm = mesh.bm
+            picked = set(faces)
+            original = {face for face in bm.faces if face.select}
+            if picked == original:
+                continue
+            domains = ((bm.faces, original),
+                       (bm.edges, {edge for edge in bm.edges if edge.select}),
+                       (bm.verts, {vert for vert in bm.verts if vert.select}))
+            saved.append((mesh, domains, tuple(bm.select_history), bm.uv_select_sync_valid))
+            for face in original - picked:
+                face.select = False
+            for face in picked - original:
+                face.select = True
+            mesh.flush()
+        yield
+    finally:
+        for mesh, domains, history, sync_valid in saved:
+            for elements, selected in domains:
+                for element in elements:
+                    value = element in selected
+                    if element.select != value:
+                        element.select = value
+            mesh.bm.select_history.clear()
+            for element in history:
+                mesh.bm.select_history.add(element)
+            mesh.bm.uv_select_sync_valid = sync_valid
+            mesh.flush()
 
 
 def window_region(area):
@@ -457,10 +527,13 @@ def window_region(area):
 def uv_area(context):
     return context.area if context.area and context.area.ui_type == 'UV' else next(
         (a for a in context.screen.areas if a.ui_type == 'UV'), None) if context.screen else None
-def native_uv(context, name, **kwargs):
-    area = uv_area(context)
+
+
+def native_uv(context, name, *, viewport=False, **kwargs):
+    area = uv_area(context) if not viewport else (
+        context.area if context.area and context.area.type == 'VIEW_3D' else None)
     op = getattr(bpy.ops.uv, name)
-    if area is None:
+    if area is None and not viewport:
         if not op.poll():
             raise ValueError("Open a UV Editor to run this command")
         result = op(**kwargs)

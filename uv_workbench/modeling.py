@@ -384,7 +384,9 @@ class UVW_PT_mesh_workbench(bpy.types.Panel):
                     col.enabled = context.mode == 'OBJECT'
                 mesh_button(col, action)
         self.layout.prop(context.scene.uv_workbench, "marking_enabled")
-        self.layout.prop(context.scene.uv_workbench, "navigation_hotkeys")
+        self.layout.prop(context.scene.uv_workbench, "shelf_enabled")
+        self.layout.prop(context.scene.uv_workbench, "keyboard_profile")
+        self.layout.prop(context.scene.uv_workbench, "paint_select_radius")
 
 
 classes = (UVW_OT_target_weld, UVW_OT_model, UVW_OT_polygon_tool, UVW_MT_boolean, UVW_PT_mesh_workbench)

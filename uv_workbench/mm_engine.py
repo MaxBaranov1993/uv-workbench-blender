@@ -25,6 +25,7 @@ from mathutils import Vector
 DIRS = ('E', 'NE', 'N', 'NW', 'W', 'SW', 'S', 'SE')
 OVERLAY_REGIONS = {'HEADER', 'TOOL_HEADER', 'TOOLS', 'UI', 'ASSET_SHELF', 'ASSET_SHELF_HEADER', 'FOOTER'}
 DIVIDER = None
+GRACE = .3  # seconds a pause may last before the menu triangle stops protecting an open cascade
 
 
 class Item:
@@ -145,17 +146,15 @@ class Level:
     as a last resort takes the spot with the least overlap.
     """
 
+    compact = False
+
     def __init__(self, session, menu, center=None, anchor=None, owner=None, flip=False, avoid=None):
         self.menu, self.center, self.owner = menu, center, owner
         self.from_list = False
-        self.boxes = {}
+        self.boxes = session.ring_boxes(menu, center) if center is not None else {}
         self.rows = []
         self.list_box = None
         self.clean = True  # False when the list could only be placed covering something
-        s = session.scale
-        if center is not None:
-            for key, item in menu.radial.items():
-                self.boxes[key] = session.radial_box(center, key, item)
         if any(menu.linear):
             self.layout_list(session, anchor, flip, avoid)
 
@@ -237,6 +236,53 @@ class Level:
         return self.center is not None
 
 
+class CompactLevel:
+    """One scrollable list. Submenus replace the visible page and expose a Back row."""
+
+    compact = True
+    radial = False
+    center = None
+    def __init__(self, session, menu, point, has_parent):
+        self.menu = menu
+        self.items = [menu.radial[key] for key in ('N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW')
+                      if key in menu.radial]
+        self.items.extend(item for item in menu.linear if item is not None)
+        self.back = session.back_item if has_parent else None
+        self.offset = 0
+        s = session.scale
+        x0, y0, x1, y1 = session.bounds
+        margin = min(4 * s, (x1 - x0) / 4, (y1 - y0) / 4)
+        width = min(max(session.text_width(item.label) + (34 + 16 * bool(item.option) + 10 * bool(item.sub)) * s
+                        for item in self.items), x1 - x0 - margin * 2)
+        self.row_h = min(session.row_h, (y1 - y0 - margin * 2) / (2 if has_parent else 1))
+        capacity = max(1, int((y1 - y0 - margin * 2) / self.row_h) - bool(self.back))
+        self.page_size = min(len(self.items), capacity)
+        # Keep room to show the scroll position, without losing the last usable row.
+        self.footer = self.row_h if self.page_size < len(self.items) and capacity >= 2 else 0
+        if self.footer:
+            self.page_size -= 1
+        height = (self.page_size + bool(self.back)) * self.row_h + self.footer
+        x = min(max(point.x - width / 2, x0 + margin), x1 - margin - width)
+        top = min(max(point.y + self.row_h / 2, y0 + margin + height), y1 - margin)
+        self.list_box = Box(x, top - height, width, height)
+        self.rows = []
+        self.rebuild_rows()
+
+    def rebuild_rows(self):
+        items = self.items[self.offset:self.offset + self.page_size]
+        if self.back:
+            items = [self.back, *items]
+        box = self.list_box
+        self.rows = [(item, Box(box.x, box.y + box.h - (index + 1) * self.row_h, box.w, self.row_h))
+                     for index, item in enumerate(items)]
+
+    def scroll(self, delta):
+        offset = min(max(self.offset + delta, 0), len(self.items) - self.page_size)
+        if offset != self.offset:
+            self.offset = offset
+            self.rebuild_rows()
+
+
 class Session:
     def __init__(self, context, menu, center):
         self.region = context.region
@@ -254,17 +300,58 @@ class Session:
             self.bounds = (0, 0, self.region.width, self.region.height)
         self.left_edge, self.right_edge = self.bounds[0], self.bounds[2]
         self.font = 0
-        root = Level(self, menu, center=center)
-        x0, y0, x1, y1 = self.bounds
-        ring_cut = any(b.x < x0 or b.x + b.w > x1 or b.y < y0 or b.y + b.h > y1 for b in root.boxes.values())
-        if not root.clean or ring_cut:
-            # Small editor: the ring and its list do not fit around the cursor without covering each other.
-            # Move the whole menu to where it fits; MarkingModal warps the cursor to the new centre.
-            root = self.relocate(menu, center) or root
-            center = root.center
-        self.levels = [root]
+        self._rings = {}
+        self.back_item = Item("Back")
+        self.compact_owner = None
         self.mouse = center.copy()
+        self.aim = None  # where the last decision about travelling toward a cascade was taken
+        self.kept = False  # the hover stays on a cascade's row only because the pointer travels toward it
+        self.moved_at = time.monotonic()
         self.hover = None  # (level index, key, option?)
+        if self.ring_fits(menu):
+            root = Level(self, menu, center=center)
+            x0, y0, x1, y1 = self.bounds
+            ring_cut = any(b.x < x0 or b.x + b.w > x1 or b.y < y0 or b.y + b.h > y1
+                           for b in root.boxes.values())
+            if not root.clean or ring_cut:
+                # Keep gestures when a different centre can accommodate the entire menu.
+                root = self.relocate(menu, center)
+        else:
+            root = None
+        self.levels = [root if root is not None else CompactLevel(self, menu, center, False)]
+        if root is not None:
+            self.mouse = root.center.copy()
+
+    def ring_fits(self, menu):
+        boxes = self.ring_boxes(menu, Vector((0, 0)))
+        if not boxes:
+            return True
+        ring = union(boxes.values())
+        x0, y0, x1, y1 = self.bounds
+        return ring.w <= x1 - x0 and ring.h <= y1 - y0
+
+    def compact_level(self):
+        level = self.levels[-1]
+        return level if level.compact else None
+
+    def compact_click(self, context, item, option, point):
+        """Enter a compact submenu or go back. Regular actions keep the normal undo path."""
+        if item is self.back_item:
+            self.levels.pop()
+            self.compact_owner = None
+            self.hover = None
+            return True
+        if item is None or not item.enabled or (option and item.option) or not item.sub:
+            return False
+        menu = item.submenu(context)
+        if menu is None or menu.empty:
+            return False
+        if not self.compact_level() and self.hover[:2] != self.compact_owner and self.ring_fits(menu):
+            return False
+        del self.levels[self.hover[0] + 1:]
+        self.levels.append(CompactLevel(self, menu, point, True))
+        self.hover = None
+        return True
 
     # -- geometry ------------------------------------------------------------
     def relocate(self, menu, center):
@@ -286,14 +373,38 @@ class Session:
         blf.size(self.font, 12 * self.scale)
         return blf.dimensions(self.font, text)[0]
 
-    def radial_box(self, center, key, item):
+    def ring_boxes(self, menu, center):
+        if not menu.radial:
+            return {}
+        if menu not in self._rings:
+            origin = Vector((0.0, 0.0))
+
+            def boxes(spread):
+                return {key: self.radial_box(origin, key, item, spread) for key, item in menu.radial.items()}
+
+            normal = boxes(1.0)
+            width = union(normal.values()).w
+            available = self.right_edge - self.left_edge - 8 * self.scale
+            if width > available:
+                # Fit long labels by tightening the horizontal gaps while leaving text and hit targets intact.
+                minimum = .4
+                compact = boxes(minimum)
+                compact_width = union(compact.values()).w
+                if compact_width < width:
+                    fraction = max(0, (available - compact_width) / (width - compact_width))
+                    normal = boxes(minimum + (1 - minimum) * fraction)
+            self._rings[menu] = normal
+        return {key: Box(center.x + box.x, center.y + box.y, box.w, box.h)
+                for key, box in self._rings[menu].items()}
+
+    def radial_box(self, center, key, item, spread):
         s = self.scale
         w = self.text_width(item.label) + 20 * s + (16 * s if item.option else 0) + (12 * s if item.sub else 0)
         h = 22 * s
         # Maya's ring: N/S above and below, E/W beside, diagonals on the 45° rays.
         dx, dy = {'N': (0, 66), 'S': (0, -66), 'E': (62, 0), 'W': (-62, 0),
                   'NE': (44, 40), 'NW': (-44, 40), 'SE': (44, -40), 'SW': (-44, -40)}[key]
-        x = center.x + dx * s
+        x = center.x + dx * s * spread
         y = center.y + dy * s
         if key in {'N', 'S'}:
             x -= w / 2
@@ -327,19 +438,58 @@ class Session:
         if bounds is None:
             return False
         x0, y0, x1, y1 = bounds
-        edge = x0 if x0 >= previous.x else x1
-        if (edge - previous.x) * (point.x - previous.x) <= 0:
+        if x0 <= point.x <= x1 and y0 <= point.y <= y1:
+            return False  # inside the cascade (e.g. a ring opened from a row): it handles the hover
+        margin = 4 * self.scale
+        if x0 - margin <= point.x <= x1 + margin and y0 - margin <= point.y <= y1 + margin:
+            return True  # a pixel or two short of it
+        # Judge the direction over a few pixels of travel, not per event: mouse events come in whole
+        # pixels, and a single straight-up 1 px step says nothing about a diagonal heading.
+        if self.aim is not None:
+            previous = self.aim
+        if (point - previous).length < 4 * self.scale:
+            return True
+        self.aim = point.copy()
+        inside_x, inside_y = x0 <= previous.x <= x1, y0 <= previous.y <= y1
+        if inside_x and inside_y:
             return False
-        a, b, c = previous, Vector((edge, y0)), Vector((edge, y1))
 
         def side(p, q, r):
             return (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x)
-        d1, d2, d3 = side(a, b, point), side(b, c, point), side(c, a, point)
-        return not ((d1 < 0 or d2 < 0 or d3 < 0) and (d1 > 0 or d2 > 0 or d3 > 0))
 
-    def update(self, context, point):
+        def in_triangle(a, b, c):
+            d1, d2, d3 = side(a, b, point), side(b, c, point), side(c, a, point)
+            return not ((d1 < 0 or d2 < 0 or d3 < 0) and (d1 > 0 or d2 > 0 or d3 > 0))
+        triangles = []
+        if not inside_y:
+            # The cascade hangs above or below its row (no room beside a two-column list): aim at its
+            # near horizontal edge, the path crosses the rows stacked in between.
+            edge = y0 if y0 >= previous.y else y1
+            if (edge - previous.y) * (point.y - previous.y) > 0:
+                triangles.append((previous, Vector((x0, edge)), Vector((x1, edge))))
+        if not inside_x:
+            edge = x0 if x0 >= previous.x else x1
+            if (edge - previous.x) * (point.x - previous.x) > 0:
+                triangles.append((previous, Vector((edge, y0)), Vector((edge, y1))))
+        return any(in_triangle(*t) for t in triangles)
+
+    def update(self, context, point, aiming=True):
+        """aiming=False for clicks: pick what is under the pointer, without the menu-triangle grace."""
+        self._update(context, point, aiming)
+        if not self.kept:
+            self.aim = point.copy()  # the next travel toward a cascade is judged from here
+
+    def _update(self, context, point, aiming):
         previous, self.mouse = self.mouse, point
+        if (point - previous).length_squared > 1e-6:
+            self.moved_at = time.monotonic()
+        self.kept = False
         s = self.scale
+        compact = self.compact_level()
+        if compact:
+            self.hover = next(((len(self.levels) - 1, row, bool(item.option) and point.x >= box.x + box.w - 18 * s)
+                               for row, (item, box) in enumerate(compact.rows) if box.contains(point)), None)
+            return
         # A ring opened from a list is drawn on top of it: its items win over the list rows beneath.
         r = self.deepest_radial()
         top = self.levels[r]
@@ -359,16 +509,27 @@ class Session:
                 nxt = self.levels[index + 1] if len(self.levels) > index + 1 else None
                 for row, (item, box) in enumerate(level.rows):
                     if item and box.contains(point):
-                        if (nxt is not None and nxt.owner and nxt.owner[0] == index and nxt.owner[1] != row
-                                and self.heading_to_child(index, previous, point)):
+                        if (aiming and nxt is not None and nxt.owner and nxt.owner[0] == index
+                                and nxt.owner[1] != row and self.heading_to_child(index, previous, point)):
                             # Keep the open submenu while the pointer travels toward it.
                             self.hover = (index, nxt.owner[1], False)
+                            self.kept = True
                             return
                         option = bool(item.option) and point.x >= box.x + box.w - 18 * s
                         self.hover = (index, row, option)
+                        self.aim = point.copy()
                         self.open_child(context, index, row, item, box, level)
                         return
                 self.hover = None
+                return
+        # Between a list and its cascade (a gap or the ring under it): keep the cascade while aiming at it.
+        # Only the deepest cascade: an ancestor's row hidden under deeper menus must not take the hover.
+        if aiming and len(self.levels) >= 2:
+            index, nxt = len(self.levels) - 2, self.levels[-1]
+            if (self.levels[index].list_box and nxt.owner and nxt.owner[0] == index
+                    and isinstance(nxt.owner[1], int) and self.heading_to_child(index, previous, point)):
+                self.hover = (index, nxt.owner[1], False)
+                self.kept = True
                 return
         r = self.deepest_radial()
         # Returning to the centre of a parent radial menu goes back to it.
@@ -408,10 +569,14 @@ class Session:
         if nxt is not None and nxt.owner == (index, key):
             return
         del self.levels[index + 1:]
+        self.compact_owner = None
         if not item.sub or not item.enabled:
             return
         menu = item.submenu(context)
         if menu is None or menu.empty:
+            return
+        if not self.ring_fits(menu):
+            self.compact_owner = (index, key)
             return
         s = self.scale
         if menu.radial and radial_point is not None:
@@ -429,8 +594,8 @@ class Session:
             # Opened from a list row: the whole ring (and its own list) goes beside, below or above the
             # parent list, never on top of it, otherwise clicks land on hidden rows.
             parent = level.list_box or box
-            probe = Level(self, Menu(menu.radial), center=Vector((0.0, 0.0)))
-            ring = union(list(probe.boxes.values()) + [Box(-20 * s, -34 * s, 40 * s, 68 * s)])
+            boxes = self.ring_boxes(menu, Vector((0.0, 0.0)))
+            ring = union(list(boxes.values()) + [Box(-20 * s, -34 * s, 40 * s, 68 * s)])
             x0, y0, x1, y1 = self.bounds
             gap = 14 * s
 
@@ -465,6 +630,9 @@ class Session:
                     if not any(overlap(p, parent) or p.w * p.h - overlap(p, area) > 1 for p in parts):
                         best = (0.0, sub)
                         break
+            if best[0] > 1e-3:
+                self.compact_owner = (index, key)
+                return
             sub = best[1]
             sub.from_list = True
             self.levels.append(sub)
@@ -474,7 +642,34 @@ class Session:
         flip = radial_point is not None and key in {'W', 'NW', 'SW'}
         avoid = level.list_box if radial_point is None and level.list_box else box
         anchor = (box.x, box.y + box.h + 4 * s)
-        self.levels.append(Level(self, menu, anchor=anchor, owner=(index, key), flip=flip, avoid=avoid))
+        child = Level(self, menu, anchor=anchor, owner=(index, key), flip=flip, avoid=avoid)
+        parent = level.list_box
+        if (radial_point is None and parent and child.list_box
+                and child.list_box.x < box.x + box.w and box.x < child.list_box.x + child.list_box.w):
+            # No room beside the whole (multi-column) list, so the cascade hangs above or below it and the
+            # way there crosses other rows. Open it beside the row's own column instead, over the
+            # neighbouring column like an ordinary cascade, so the pointer reaches it sideways.
+            column = Box(box.x, parent.y, box.w, parent.h)
+            beside = Level(self, menu, anchor=anchor, owner=(index, key), avoid=column)
+            if beside.clean and not (beside.list_box.x < column.x + column.w and column.x < beside.list_box.x + beside.list_box.w):
+                child = beside
+        if child.clean:
+            self.levels.append(child)
+        else:
+            self.compact_owner = (index, key)
+
+    def settle(self, context):
+        """The pointer rested on another row while the menu triangle kept a cascade open: like desktop
+        menus, a short pause hands the hover to what is under the pointer (e.g. the row right above
+        "Mapping" when its cascade hangs above the list). Returns True when the hover changed."""
+        if not self.kept or time.monotonic() - self.moved_at < GRACE:
+            return False
+        if not any(item is not None and box.contains(self.mouse)
+                   for level in self.levels if level.list_box for item, box in level.rows):
+            return False  # resting in a gap or over the ring: only another row may take the hover
+        before = self.hover
+        self.update(context, self.mouse, aiming=False)
+        return self.hover != before
 
     def far_from_radial(self, point):
         """True when a radial hover comes only from the direction, far outside the drawn ring."""
@@ -510,11 +705,12 @@ class Session:
     def _draw(self):
         gpu.state.blend_set('ALPHA')
         s = self.scale
-        active = self.deepest_radial()
+        compact = self.compact_level()
+        active = len(self.levels) - 1 if compact else self.deepest_radial()
         blf.size(self.font, 12 * s)
         cap = blf.dimensions(self.font, "Xg")[1]
         for index, level in enumerate(self.levels):
-            if index < active and not self.levels[active].from_list:
+            if index < active and (compact or not self.levels[active].from_list):
                 # Maya removes the parent marking menu once a radial submenu takes over.
                 continue
             alpha = 1.0
@@ -540,10 +736,14 @@ class Session:
                         draw_lines(((box.x + 6 * s, y), (box.x + box.w - 6 * s, y)), faded(COLORS['divider'], alpha))
                         continue
                     hot = self.hover is not None and self.hover[:2] == (index, row)
-                    self.draw_item(item, box, hot, alpha, cap, radial=False)
+                    self.draw_item(item, box, hot, alpha, cap, radial=False, compact=bool(compact))
+                if compact and compact.footer:
+                    blf.color(self.font, *COLORS['text_off'])
+                    blf.position(self.font, b.x + 8 * s, b.y + 4 * s, 0)
+                    blf.draw(self.font, f"{compact.offset + 1}–{compact.offset + compact.page_size} / {len(compact.items)}")
         gpu.state.blend_set('NONE')
 
-    def draw_item(self, item, box, hot, alpha, cap, radial):
+    def draw_item(self, item, box, hot, alpha, cap, radial, compact=False):
         s = self.scale
         option_hot = hot and self.hover[2]
         if radial:
@@ -555,7 +755,15 @@ class Session:
         blf.color(self.font, *faded(color, alpha))
         x = box.x + (10 * s if radial else 22 * s)
         blf.position(self.font, x, box.y + (box.h - cap) / 2 + 2 * s, 0)
-        blf.draw(self.font, item.label)
+        label = item.label
+        if compact:
+            reserved = (12 + (16 if item.option else 0) + (10 if item.sub else 0)) * s
+            available = box.x + box.w - x - reserved
+            if blf.dimensions(self.font, label)[0] > available:
+                while label and blf.dimensions(self.font, label + "…")[0] > available:
+                    label = label[:-1]
+                label = label + "…" if label else ""
+        blf.draw(self.font, label)
         if item.checked is not None and not radial:
             cx, cy = box.x + 11 * s, box.y + box.h / 2
             if item.checked:
@@ -594,7 +802,7 @@ class MarkingModal:
         self.session = Session(context, menu, pressed)
         self.button = event.type
         self.window, self.area, self.region = context.window, context.area, context.region
-        center = self.session.levels[0].center
+        center = self.session.mouse
         self.stale = None
         if (center - pressed).length > 1:
             # The menu was moved to fit the editor: bring the pointer to its centre so gestures start there.
@@ -617,7 +825,10 @@ class MarkingModal:
             except (TypeError, ValueError, RuntimeError):
                 pass
         self._handle = self._handles[0][0] if self._handles else None
-        context.window_manager.modal_handler_add(self)
+        self._timer = context.window_manager.event_timer_add(.1, window=context.window)
+        if not context.window_manager.modal_handler_add(self):
+            self.cleanup()
+            return {'CANCELLED'}
         self.area.tag_redraw()
         return {'RUNNING_MODAL'}
 
@@ -643,6 +854,9 @@ class MarkingModal:
             self._space.draw_handler_remove(handle, kind)
         self._handles = []
         self._handle = None
+        timer, self._timer = getattr(self, '_timer', None), None
+        if timer is not None:
+            bpy.context.window_manager.event_timer_remove(timer)
         try:
             self.area.tag_redraw()
         except ReferenceError:
@@ -666,6 +880,10 @@ class MarkingModal:
         if event.type in {'ESC', 'WINDOW_DEACTIVATE'}:
             self.cleanup()
             return {'CANCELLED'}
+        if event.type == 'TIMER':
+            if session.settle(context):
+                self.area.tag_redraw()
+            return {'PASS_THROUGH'}
         if self.stale is not None:
             # The menu was moved and the pointer warped: events still reporting the press position are
             # stale. A release there is a quick click (menu stays open), never a gesture toward an item.
@@ -674,6 +892,14 @@ class MarkingModal:
                     self.sticky = True
                 return {'RUNNING_MODAL'}
             self.stale = None
+        compact = session.compact_level()
+        if compact and event.type in {'WHEELUPMOUSE', 'WHEELDOWNMOUSE', 'UP_ARROW', 'DOWN_ARROW'}:
+            if event.value == 'PRESS':
+                compact.scroll(-1 if event.type in {'WHEELUPMOUSE', 'UP_ARROW'} else 1)
+                session.update(context, self.point(event))
+                self.pending = None
+                self.area.tag_redraw()
+            return {'RUNNING_MODAL'}
         if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
             p = self.point(event)
             if (p - self.start_point).length > 6 * session.scale:
@@ -683,8 +909,16 @@ class MarkingModal:
             return {'RUNNING_MODAL'}
         if not self.sticky:
             if event.type == self.button and event.value == 'RELEASE':
-                session.update(context, self.point(event))
+                point = self.point(event)
+                if (point - session.mouse).length_squared > 1e-6:
+                    # Releasing where the pointer already is keeps the highlighted item: re-testing the
+                    # menu triangle without movement would hand it to the row under the pointer.
+                    session.update(context, point)
                 item, option = session.hovered_item()
+                if compact or session.compact_click(context, item, option, self.point(event)):
+                    self.sticky = True
+                    self.area.tag_redraw()
+                    return {'RUNNING_MODAL'}
                 if item is not None and item.enabled and (item.run or (option and item.option)):
                     return self.execute_item(context, item, option)
                 quick = time.monotonic() - self.started < .35 or not self.moved
@@ -701,7 +935,7 @@ class MarkingModal:
                 # Swallow the release of the click that closed the menu.
                 return {'FINISHED'} if event.value == 'RELEASE' else {'RUNNING_MODAL'}
             point = self.point(event)
-            session.update(context, point)
+            session.update(context, point, aiming=False)
             item, option = session.hovered_item()
             if item is not None and session.far_from_radial(point):
                 # A click well outside the ring closes the menu instead of picking by direction.
@@ -717,8 +951,11 @@ class MarkingModal:
                 return {'RUNNING_MODAL'}
             if event.value == 'RELEASE' and self.pending is not None:
                 pending, self.pending = self.pending, None
-                if item is not None and item is pending[0] and item.enabled and (item.run or (option and item.option)):
-                    return self.execute_item(context, item, option)
+                if item is not None and item is pending[0] and item.enabled:
+                    if session.compact_click(context, item, option, point):
+                        self.area.tag_redraw()
+                    elif item.run or (option and item.option):
+                        return self.execute_item(context, item, option)
                 return {'RUNNING_MODAL'}
         return {'RUNNING_MODAL'}
 

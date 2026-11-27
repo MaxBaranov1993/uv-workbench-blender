@@ -4,6 +4,7 @@ Run (opens a separate Blender window for a few seconds):
   Blender --factory-startup --enable-event-simulate --python tests/gui_marking_menus.py -- OUTPUT_DIR
 """
 
+import os
 from pathlib import Path
 import sys
 import traceback
@@ -204,12 +205,14 @@ def check_shell():
     ts = bpy.context.scene.tool_settings
     log("AFTER UV SHELL: mode", bpy.context.mode, "sync", ts.use_uv_select_sync, "island", ts.use_uv_select_island)
     STATE['shell_ok'] = bpy.context.mode == 'EDIT_MESH' and ts.use_uv_select_island
+    assert STATE['shell_ok'], "The chained gesture did not enter UV Shell mode"
 
 
 def check_face():
     ts = bpy.context.scene.tool_settings
     log("AFTER FACE: mode", bpy.context.mode, "mesh_select_mode", tuple(ts.mesh_select_mode),
         "island", ts.use_uv_select_island)
+    assert tuple(ts.mesh_select_mode) == (False, False, True) and not ts.use_uv_select_island
     bpy.ops.mesh.select_all(action='SELECT')
 
 
@@ -268,8 +271,7 @@ def tick():
         return None
     except Exception:
         log("ERROR", traceback.format_exc())
-        bpy.ops.wm.quit_blender()
-        return None
+        os._exit(1)  # Blender timers do not propagate exceptions to the process exit code.
 
 
 bpy.app.timers.register(tick, first_interval=1.5)

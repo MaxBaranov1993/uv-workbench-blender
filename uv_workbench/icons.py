@@ -59,7 +59,13 @@ def register():
     _SET = bpy.utils.previews.new()
     if FOLDER.is_dir():
         for path in FOLDER.glob("*.png"):
-            _SET.load(path.stem, str(path), 'IMAGE')
+            # force_reload: after Reload Scripts or disabling/enabling the add-on Blender may still hold
+            # the freed previews of the previous collection for these paths. Reading the sizes loads the
+            # pixels now; deferred loading never finished in the tool header and the shelf showed blank
+            # (or spinning) buttons.
+            preview = _SET.load(path.stem, str(path), 'IMAGE', force_reload=True)
+            preview.icon_size[:]
+            preview.image_size[:]
 
 
 def unregister():

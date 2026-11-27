@@ -44,7 +44,7 @@ def run():
         "Object Mode": ["alt+LEFTMOUSE:PRESS", "alt+MIDDLEMOUSE:PRESS", "alt+RIGHTMOUSE:PRESS", "Z:PRESS",
                         "shift+Z:PRESS", "Q:PRESS", "W:PRESS", "F8:PRESS", "F9:PRESS", "F10:PRESS", "F11:PRESS",
                         "F12:PRESS", "NUMPAD_4:PRESS", "FIVE:PRESS", "ctrl+G:PRESS", "P:PRESS", "shift+P:PRESS",
-                        "ctrl+H:PRESS", "alt+H:PRESS", "X:PRESS", "X:RELEASE", "V:PRESS", "D:PRESS", "D:RELEASE",
+                        "ctrl+H:PRESS", "alt+H:PRESS", "X:PRESS", "V:PRESS", "D:PRESS",
                         "B:PRESS", "ctrl+D:PRESS", "SPACE:PRESS", "shift+I:PRESS", "F:PRESS", "shift+F:PRESS"],
         "Mesh": ["LEFTMOUSE:DOUBLE_CLICK", "shift+PERIOD:PRESS", "shift+COMMA:PRESS", "ctrl+E:PRESS",
                  "DEL:PRESS", "ctrl+DEL:PRESS", "alt+LEFTMOUSE:PRESS"],
@@ -74,12 +74,22 @@ def run():
             return bpy.ops.uv_workbench.maya_key('EXEC_DEFAULT', action=action, **kw)
 
         act('SMOOTH_3')
-        assert maya_keys.SMOOTH_MODIFIER in cube.modifiers and not cube.show_wire
+        preview = cube.modifiers.get(maya_keys.SMOOTH_MODIFIER)
+        assert preview and not preview.show_render and not cube.show_wire
         act('SMOOTH_2')
         assert cube.show_wire
         act('SMOOTH_1')
         assert maya_keys.SMOOTH_MODIFIER not in cube.modifiers and not cube.show_wire
-        print("PASS 1/2/3 smooth preview", flush=True)
+        existing = cube.modifiers.new(maya_keys.SMOOTH_MODIFIER, 'SUBSURF')
+        cube.show_wire = True
+        act('SMOOTH_3')
+        generated = next(m for m in cube.modifiers if m != existing)
+        generated.name = 'Renamed preview'
+        act('SMOOTH_1')
+        assert list(cube.modifiers) == [existing] and existing.show_render and cube.show_wire
+        cube.modifiers.remove(existing)
+        cube.show_wire = False
+        print("PASS 1/2/3 viewport preview, modifier ownership and original wireframe", flush=True)
 
         shade = view.spaces.active.shading
         for action, expect in (('WIRE', ('WIREFRAME', None)), ('SHADED', ('SOLID', 'MATERIAL')),
@@ -90,20 +100,25 @@ def run():
         print("PASS 4/5/6/7 display modes", flush=True)
 
         tools = context.tool_settings
-        before = (tools.use_snap, set(tools.snap_elements))
-        act('SNAP_POINT')
-        assert tools.use_snap and tools.snap_elements == {'VERTEX'}
-        act('SNAP_OFF')
-        assert (tools.use_snap, set(tools.snap_elements)) == before
-        act('SNAP_GRID')
+        before = (tools.use_snap, set(tools.snap_elements), tools.use_snap_grid_absolute,
+                  tools.use_snap_uv, set(tools.snap_uv_element), tools.use_transform_data_origin)
+        held = maya_keys.HeldKeys(context.scene)
+        held.release('D')
+        held.press('X')
         assert tools.snap_elements == {'INCREMENT'} and tools.use_snap_grid_absolute
-        act('SNAP_OFF')
-        print("PASS hold X / C / V snapping restores the previous state", flush=True)
-
-        act('PIVOT_ON')
+        held.press('C')
+        assert tools.snap_elements == {'EDGE'}
+        held.press('V', uv=True)
+        assert tools.snap_uv_element == {'VERTEX'}
+        held.release('C')
+        assert tools.snap_elements == {'INCREMENT'}
+        held.press('D')
         assert tools.use_transform_data_origin
-        act('PIVOT_OFF')
-        assert not tools.use_transform_data_origin
+        held.restore()
+        assert (tools.use_snap, set(tools.snap_elements), tools.use_snap_grid_absolute,
+                tools.use_snap_uv, set(tools.snap_uv_element), tools.use_transform_data_origin) == before
+        print("PASS stacked X / C / V snapping, independent UV snapping and D restore", flush=True)
+
         act('SOFT')
         assert tools.use_proportional_edit_objects
         act('SOFT')

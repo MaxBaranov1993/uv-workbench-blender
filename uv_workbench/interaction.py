@@ -3,6 +3,7 @@
 from collections import defaultdict
 from math import atan2, degrees, floor
 
+import bmesh
 import bpy
 import gpu
 from bpy.props import StringProperty
@@ -10,7 +11,7 @@ from gpu_extras.batch import batch_for_shader
 from mathutils import Vector
 
 from . import command, edit
-from .topology import meshes, midpoint, selection_mode, window_region
+from .topology import edit_objects, meshes, midpoint, selection_mode, window_region
 
 
 def segment_distance(point, a, b):
@@ -288,6 +289,224 @@ class UVW_OT_mouse_select(bpy.types.Operator):
         return {'RUNNING_MODAL'}
 
 
+_POINT_EDITS = {}
+_ANCHOR_CURSORS = {}
+_ANCHOR_BEFORE_UNDO = {}
+
+
+def anchor_state(scene):
+    s = scene.uv_workbench
+    return s.custom_anchor_active, s.pivot_manual, tuple(s.pivot_uv)
+
+
+def remember_anchor_cursor(context):
+    # Screen settings aren't stored in Blender's undo snapshots.
+    handlers = bpy.app.handlers
+    if sync_anchor_cursors not in handlers.undo_post:
+        _ANCHOR_CURSORS.clear()
+        _ANCHOR_BEFORE_UNDO.clear()
+        for callbacks, callback in anchor_undo_handlers():
+            callbacks.append(callback)
+    space = context.space_data
+    cursors = _ANCHOR_CURSORS.setdefault(context.scene.session_uid, {})
+    cursors.setdefault(space.as_pointer(), (space, tuple(space.cursor_location), space.pivot_point))
+
+
+def capture_anchor_before_undo(scene):
+    if scene.session_uid in _ANCHOR_CURSORS:
+        _ANCHOR_BEFORE_UNDO[scene.session_uid] = anchor_state(scene)
+
+
+def sync_anchor_cursors(scene):
+    before = _ANCHOR_BEFORE_UNDO.pop(scene.session_uid, None)
+    if before is None:
+        return
+    after = anchor_state(scene)
+    if before == after or not (before[0] or after[0]):
+        return
+    cursors = _ANCHOR_CURSORS[scene.session_uid]
+    _, manual, point = after
+    for key, (space, cursor, pivot) in tuple(cursors.items()):
+        try:
+            space.cursor_location, space.pivot_point = (point, 'CURSOR') if manual else (cursor, pivot)
+        except ReferenceError:
+            del cursors[key]
+
+
+def anchor_undo_handlers():
+    handlers = bpy.app.handlers
+    return ((handlers.undo_pre, capture_anchor_before_undo), (handlers.redo_pre, capture_anchor_before_undo),
+            (handlers.undo_post, sync_anchor_cursors), (handlers.redo_post, sync_anchor_cursors))
+
+
+def end_point_edits():
+    for operator in tuple(_POINT_EDITS.values()):
+        operator.cancel(bpy.context)
+    for callbacks, callback in anchor_undo_handlers():
+        if callback in callbacks:
+            callbacks.remove(callback)
+    _ANCHOR_CURSORS.clear()
+    _ANCHOR_BEFORE_UNDO.clear()
+
+
+def moving_origin(context):
+    operator = _POINT_EDITS.get(context.window.as_pointer()) if context.window else None
+    return operator is not None and operator.area == context.area and operator.target == 'ORIGIN'
+
+
+def point_on_selection(context):
+    settings = context.scene.uv_workbench
+    if settings.custom_anchor_active:
+        return tuple(settings.pivot_uv)
+    if settings.pivot_source == 'AREA':
+        anchor = settings.pivot_anchor if settings.pivot_anchor >= 0 else 4
+        return tuple(edit.box_point(settings.pivot_box, (anchor % 3) / 2, (anchor // 3) / 2))
+
+    def selected_uvs():
+        sync = context.tool_settings.use_uv_select_sync
+        for obj in edit_objects(context):
+            bm = bmesh.from_edit_mesh(obj.data)
+            layer = bm.loops.layers.uv.active
+            if layer is None:
+                continue
+            synced_from_mesh = sync and not bm.uv_select_sync_valid
+            for face in bm.faces:
+                if face.hide or (not sync and not face.select):
+                    continue
+                for loop in face.loops:
+                    selected = loop.vert.select if synced_from_mesh else loop.uv_select_vert
+                    if selected:
+                        yield loop[layer].uv
+
+    low, high = [float('inf')] * 2, [float('-inf')] * 2
+    for uv in selected_uvs():
+        for i, value in enumerate(uv):
+            low[i], high[i] = min(low[i], value), max(high[i], value)
+    if low[0] == float('inf'):
+        return tuple(settings.pivot_uv)
+    anchor = settings.pivot_anchor if settings.pivot_anchor >= 0 else 4
+    fractions = ((anchor % 3) / 2, (anchor // 3) / 2)
+    return tuple(start + (end - start) * f for start, end, f in zip(low, high, fractions))
+
+
+class UVW_OT_hold_point(bpy.types.Operator):
+    bl_idname = "uv_workbench.hold_point"
+    bl_label = "Hold D to Edit UV Point"
+    bl_description = "Hold D, drag with the left mouse button, then release D to place the point"
+    bl_options = {'INTERNAL', 'UNDO', 'MODAL_PRIORITY'}
+
+    @classmethod
+    def poll(cls, context):
+        return bool(context.window and context.area and context.area.ui_type == 'UV'
+                    and context.region and context.region.type == 'WINDOW'
+                    and command.edit_poll(context) and context.scene.uv_workbench.navigation_hotkeys
+                    and not context.window_manager.uv_workbench_tool_running)
+
+    def invoke(self, context, event):
+        self.area, self.region, self.scene, self.window = context.area, context.region, context.scene, context.window
+        self.screen = self.window.screen
+        self.manager = context.window_manager
+        self.window_key = self.window.as_pointer()
+        settings = self.scene.uv_workbench
+        self.target = settings.d_point_target
+        self.point = point_on_selection(context) if self.target == 'ANCHOR' else tuple(settings.origin_uv)
+        self.dragging = self.changed = False
+        self.scale = context.preferences.system.ui_scale or 1.0
+        self.handle = bpy.types.SpaceImageEditor.draw_handler_add(self.draw_marker, (), 'WINDOW', 'POST_PIXEL')
+        _POINT_EDITS[self.window_key] = self
+        self.manager.uv_workbench_tool_running = True
+        self.manager.modal_handler_add(self)
+        name = "Anchor Point" if self.target == 'ANCHOR' else "Origin"
+        self.area.header_text_set(f"{name}  ·  Drag with LMB  ·  Release D to apply  ·  Esc to cancel")
+        self.area.tag_redraw()
+        return {'RUNNING_MODAL'}
+
+    def draw_marker(self):
+        if bpy.context.region != self.region:
+            return
+        x, y = self.region.view2d.view_to_region(*self.point, clip=False)
+        radius = 10 * self.scale
+        cross = ((x - radius, y), (x + radius, y), (x, y - radius), (x, y + radius))
+        shader = gpu.shader.from_builtin('UNIFORM_COLOR')
+        batch = batch_for_shader(shader, 'LINES', {'pos': cross})
+        depth = gpu.state.depth_test_get()
+        gpu.state.depth_test_set('NONE')
+        try:
+            shader.bind()
+            color = (.53, .84, 1., 1.) if self.target == 'ANCHOR' else (1., .79, .13, 1.)
+            for width, rgba in ((4, (0., 0., 0., 1.)), (2, color)):
+                gpu.state.line_width_set(width)
+                shader.uniform_float('color', rgba)
+                batch.draw(shader)
+        finally:
+            gpu.state.line_width_set(1)
+            gpu.state.depth_test_set(depth)
+
+    def modal(self, context, event):
+        if (_POINT_EDITS.get(self.window_key) is not self or context.scene != self.scene
+                or self.window.screen != self.screen or self.area not in self.screen.areas[:]
+                or self.area.ui_type != 'UV'
+                or context.mode != 'EDIT_MESH' or not self.scene.uv_workbench.navigation_hotkeys
+                or event.type in {'WINDOW_DEACTIVATE', 'ESC'}):
+            self.cancel(context)
+            return {'CANCELLED'}
+        if event.type == 'D':
+            if event.value != 'RELEASE':
+                return {'RUNNING_MODAL'}
+            if self.changed:
+                with context.temp_override(window=self.window, area=self.area, region=self.region):
+                    if self.target == 'ANCHOR':
+                        remember_anchor_cursor(context)
+                        command.place_anchor(context, self.point)
+                    else:
+                        command.run(context, 'ORIGIN_SET', x=self.point[0], y=self.point[1])
+                    # Ask Blender to capture the scene change with the operator's mesh undo step.
+                    context.scene.update_tag()
+            self.cancel(context)
+            return {'FINISHED'} if self.changed else {'CANCELLED'}
+        point = mouse_point(self.region, event)
+        inside = 0 <= point.x < self.region.width and 0 <= point.y < self.region.height
+        if inside and event.type == 'LEFTMOUSE' and event.value == 'PRESS':
+            # Blender routes modal events through the invoking region even over the sidebar.
+            inside = not any(r.type != 'WINDOW' and r.width > 1 and r.height > 1
+                             and r.x <= event.mouse_x < r.x + r.width and r.y <= event.mouse_y < r.y + r.height
+                             for r in self.area.regions)
+        if event.type == 'LEFTMOUSE':
+            if event.value == 'PRESS' and inside:
+                self.dragging = True
+                self.update_point(point)
+            elif event.value == 'RELEASE' and self.dragging:
+                if inside:
+                    self.update_point(point)
+                self.dragging = False
+            else:
+                return {'PASS_THROUGH'}
+            return {'RUNNING_MODAL'}
+        if self.dragging and event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
+            if inside:
+                self.update_point(point)
+            return {'RUNNING_MODAL'}
+        return {'PASS_THROUGH'}
+
+    def update_point(self, point):
+        self.point = self.region.view2d.region_to_view(*point)
+        self.changed = True
+        self.area.tag_redraw()
+
+    def cancel(self, context):
+        if _POINT_EDITS.get(self.window_key) is self:
+            del _POINT_EDITS[self.window_key]
+            self.manager.uv_workbench_tool_running = False
+        if self.handle is not None:
+            bpy.types.SpaceImageEditor.draw_handler_remove(self.handle, 'WINDOW')
+            self.handle = None
+        try:
+            self.area.header_text_set(None)
+            self.area.tag_redraw()
+        except ReferenceError:
+            pass
+
+
 TOOL_NAMES = {
     'PIN': 'Pin Tool', 'CUT': 'Cut Tool', 'SEW': 'Sew Tool', 'GRAB': 'Grab',
     'PINCH': 'Pinch', 'SMEAR': 'Smear', 'MIRROR': 'Symmetrize',
@@ -321,7 +540,9 @@ class UVW_OT_tool(bpy.types.Operator):
         s = context.scene.uv_workbench
         if self.tool == 'PIVOT':
             space = self.area.spaces.active
-            self.saved_pivot = (s.pivot_manual, tuple(s.pivot_uv), tuple(space.cursor_location), space.pivot_point)
+            self.saved_pivot = (s.pivot_manual, tuple(s.pivot_uv), s.pivot_anchor,
+                                s.custom_anchor_active, tuple(s.custom_anchor_uv),
+                                tuple(space.cursor_location), space.pivot_point)
             command.run(context, 'PIVOT_EDIT')
             space.cursor_location = s.pivot_uv
             space.pivot_point = 'CURSOR'
@@ -462,13 +683,16 @@ class UVW_OT_tool(bpy.types.Operator):
             if self.tool == 'PIVOT':
                 s = context.scene.uv_workbench
                 space = self.area.spaces.active
-                s.pivot_manual, s.pivot_uv, space.cursor_location, space.pivot_point = self.saved_pivot
+                (s.pivot_manual, s.pivot_uv, s.pivot_anchor, s.custom_anchor_active, s.custom_anchor_uv,
+                 space.cursor_location, space.pivot_point) = self.saved_pivot
             for m, (loops, seams) in self.original.items():
                 for l, (co, pinned) in loops.items():
                     l[m.layer].uv, l[m.layer].pin_uv = co, pinned
                 for edge, seam in seams.items():
                     edge.seam = seam
                 m.flush()
+        elif self.tool == 'PIVOT':
+            context.scene.update_tag()
         bpy.types.SpaceImageEditor.draw_handler_remove(self.handle, 'WINDOW')
         context.window_manager.uv_workbench_tool_running = False
         self.area.header_text_set(None)
@@ -491,8 +715,7 @@ class UVW_OT_tool(bpy.types.Operator):
                 self.active_stroke = True
             if self.active_stroke and event.type in {'LEFTMOUSE', 'MOUSEMOVE'}:
                 uv = self.region.view2d.region_to_view(*point)
-                context.scene.uv_workbench.pivot_uv = uv
-                self.area.spaces.active.cursor_location = uv
+                command.place_anchor(context, uv)
                 self.area.tag_redraw()
                 return {'RUNNING_MODAL'}
             return {'PASS_THROUGH'}

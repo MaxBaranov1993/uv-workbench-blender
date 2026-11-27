@@ -1,12 +1,12 @@
 """Marking gestures and context menus for the 3D View and UV Editor."""
 
 import bpy
-from bpy.props import EnumProperty, StringProperty
+from bpy.props import BoolProperty, EnumProperty, IntVectorProperty, StringProperty
 from bpy_extras import view3d_utils
 
 from . import modeling, viewport_shells
 from .mm_engine import MarkingModal, UVW_OT_mm_run
-from .topology import leave_corner_selection, selection_mode, set_mode
+from .topology import leave_corner_selection, meshes, selection_mode, set_mode
 
 
 _TARGETS = {}
@@ -82,16 +82,32 @@ def open_editor(context, ui_type):
         context.area.spaces.active.show_region_ui = True
 
 
-def show_properties(context, section):
+def show_properties(context, section, allow_replace=True):
     area = next((a for a in context.screen.areas if a.type == 'PROPERTIES'), None)
     if area is None:
+        if not allow_replace:
+            raise ValueError("Open a Properties editor in this layout")
         context.area.type = 'PROPERTIES'
         area = context.area
     area.spaces.active.context = section
     area.tag_redraw()
 
 
-def select_mode(context, mode, obj, convert=False):
+def convert_viewport_to_uv(context):
+    leave_corner_selection(context)
+    if context.tool_settings.use_uv_select_sync:
+        bpy.ops.uv_workbench.mode(mode='VERTEX', convert=1)
+        return
+    # With Sync off, UVs exist in the editor only for faces selected in the mesh.
+    data = meshes(context)
+    selections = [(mesh, {node for node, loops in mesh.nodes.items() if loops[0].vert.select})
+                  for mesh in data]
+    set_mode(context, 'VERTEX')
+    for mesh, nodes in selections:
+        mesh.write_selection('VERTEX', nodes)
+
+
+def select_mode(context, mode, obj, convert=False, mouse=None, from_hotkey=False):
     settings = context.scene.uv_workbench
     if context.area.type == 'VIEW_3D' and mode == 'SHELL':
         from_object = context.mode != 'EDIT_MESH'
@@ -100,7 +116,7 @@ def select_mode(context, mode, obj, convert=False):
                 raise ValueError("The mesh needs a UV map")
             set_active(context, obj, replace=not obj.select_get())
             bpy.ops.object.mode_set(mode='EDIT')
-        _, coords = _TARGETS.get(target_key(context), ("", None))
+        coords = mouse if from_hotkey else _TARGETS.get(target_key(context), ("", None))[1]
         viewport_shells.enter(context, coords, from_object)
         return
     if context.area.ui_type == 'UV' or mode in {'UV', 'SHELL', 'CORNER'}:
@@ -116,6 +132,8 @@ def select_mode(context, mode, obj, convert=False):
             context.tool_settings.use_uv_select_sync = False
             context.tool_settings.uv_sticky_select_mode = 'DISABLED'
             set_mode(context, 'VERTEX')
+        elif mode == 'UV' and convert and context.area.type == 'VIEW_3D':
+            convert_viewport_to_uv(context)
         elif context.area.ui_type == 'UV' and mode in UV_MODES:
             result = bpy.ops.uv_workbench.mode(mode=UV_MODES[mode], convert=int(convert))
             if 'CANCELLED' in result:
@@ -255,6 +273,8 @@ class UVW_OT_marking_action(bpy.types.Operator):
     action: StringProperty(options={'SKIP_SAVE'})
     mode: StringProperty(options={'SKIP_SAVE'})
     name: StringProperty(options={'SKIP_SAVE'})
+    from_hotkey: BoolProperty(options={'SKIP_SAVE'})
+    mouse: IntVectorProperty(size=2, default=(-1, -1), options={'SKIP_SAVE'})
 
     @classmethod
     def description(cls, context, properties):
@@ -270,11 +290,15 @@ class UVW_OT_marking_action(bpy.types.Operator):
 
     def run(self, context):
         action = self.action
-        obj = context.edit_object or hovered(context)
+        obj = context.edit_object or (context.active_object if self.from_hotkey else hovered(context))
         if obj is None:
             raise ValueError("Point at a mesh object")
         if action in {'MODE', 'CONVERT'}:
-            select_mode(context, self.mode, obj, convert=action == 'CONVERT')
+            mouse = tuple(self.mouse)
+            if mouse == (-1, -1):
+                mouse = None
+            select_mode(context, self.mode, obj, convert=action == 'CONVERT',
+                        mouse=mouse, from_hotkey=self.from_hotkey)
         elif action == 'SELECT':
             select_objects(context, [obj], obj)
         elif action == 'HIERARCHY':
@@ -298,7 +322,7 @@ class UVW_OT_marking_action(bpy.types.Operator):
             select_objects(context, related_inputs(obj) if action == 'RELATED_IN' else related_outputs(context, obj))
         elif action == 'PROPERTIES':
             set_active(context, obj)
-            show_properties(context, self.mode)
+            show_properties(context, self.mode, allow_replace=not self.from_hotkey)
         elif action == 'MODIFIER':
             set_active(context, obj)
             modifier = obj.modifiers.get(self.name)

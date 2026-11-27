@@ -6,6 +6,8 @@ import bpy
 import gpu
 from gpu_extras.batch import batch_for_shader
 
+from .interaction import moving_origin
+
 
 _opened = set()
 _ORIGIN_HANDLE = []
@@ -19,7 +21,7 @@ def draw_origin():
         return
     scene = context.scene
     settings = getattr(scene, "uv_workbench", None) if scene else None
-    if settings is None or not settings.show_origin or context.mode != 'EDIT_MESH':
+    if settings is None or not settings.show_origin or context.mode != 'EDIT_MESH' or moving_origin(context):
         return
     x, y = region.view2d.view_to_region(*settings.origin_uv, clip=False)
     scale = (context.preferences.system.ui_scale or 1.0) if context.preferences else 1.0
@@ -48,6 +50,8 @@ def _open_in_active_uv_editors():
     current = set()
     if manager is None:
         return 0.4
+    prefs = bpy.context.preferences
+    scale = (prefs.system.ui_scale or 1.0) if prefs else 1.0
     for window in manager.windows:
         screen = window.screen
         if screen is None:
@@ -61,11 +65,17 @@ def _open_in_active_uv_editors():
                 continue
             space = area.spaces.active
             if not space.show_region_ui:
+                # Keep a usable UV canvas in narrow splits. Users can still open the sidebar with N.
+                if area.width < 280 * scale:
+                    continue
                 space.show_region_ui = True
                 area.tag_redraw()
                 continue
             region = next((r for r in area.regions if r.type == 'UI'), None)
-            if region is None or region.is_property_readonly('active_panel_category'):
+            if region is None or region.width <= 1:
+                continue
+            if region.is_property_readonly('active_panel_category'):
+                _opened.add(key)
                 continue
             try:
                 region.active_panel_category = "UV Workbench"

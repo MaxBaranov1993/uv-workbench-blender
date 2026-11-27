@@ -4,6 +4,7 @@ Run (uses the installed add-on and user preferences, opens a temporary window):
   Blender --enable-event-simulate --python tests/gui_maya_keys.py -- OUTPUT_DIR
 """
 
+import os
 from pathlib import Path
 import sys
 import traceback
@@ -158,6 +159,7 @@ def steps():
 def finish():
     passed = sum(ok for _, ok in RESULTS)
     log(f"RESULT {passed}/{len(RESULTS)}")
+    assert passed == len(RESULTS), "One or more Maya hotkeys failed"
     bpy.ops.wm.quit_blender()
 
 
@@ -173,8 +175,7 @@ def tick():
         return None
     except Exception:
         log("ERROR", traceback.format_exc())
-        bpy.ops.wm.quit_blender()
-        return None
+        os._exit(1)  # Blender timers do not propagate exceptions to the process exit code.
 
 
 bpy.app.timers.register(tick, first_interval=2.0)

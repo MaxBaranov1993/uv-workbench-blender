@@ -9,7 +9,7 @@
 
 ![Marking menu в 3D: ПКМ по объекту и подменю UV Sets](docs/images/3d-rmb-cascade.png)
 
-> Аддон не связан с Autodesk. Названия пунктов повторяют меню Maya, чтобы руки работали по памяти; расчёты (Unfold, Optimize, Layout и др.) выполняют алгоритмы Blender, поэтому результат может отличаться от Maya.
+> Аддон не связан с Autodesk. Названия пунктов повторяют меню Maya, чтобы руки работали по памяти; часть расчётов (Unfold, Optimize, Layout и др.) выполняется алгоритмами Blender.
 
 ## Установка
 
@@ -25,9 +25,17 @@
 1. Выделите меш и перейдите в **Edit Mode**.
 2. Откройте рабочую область **UV Editing** — вкладка **UV Workbench** в боковой панели UV Editor (N) открывается сама.
 3. Нажмите **ПКМ** в 3D-виде или UV Editor — откроется marking menu. Тяните к пункту и отпустите, или кликните без движения: меню останется открытым и пункт выбирается кликом.
-4. Все клавиши Maya выключаются одним флажком **Maya Hotkeys** (N → Mesh Workbench или UV Workbench → Workbench Options), marking menus — флажком **Right-click Marking Menus**.
+4. Профиль клавиш выбирается в **Keyboard Profile** (N → Mesh Workbench или UV Workbench → Workbench Options). **Maya Hybrid** сохраняет текущую раскладку, **UV Workbench Only** возвращает клавиатуру Blender. Marking menus и UV-мышь управляются своими переключателями.
 
 ## Что работает
+
+### Верхняя полка Workbench
+
+Под строкой **File / Edit / …** полка показывается в верхней панели инструментов 3D View (окно модели, в UV Editor её нет). Если в аддон положены иконки Maya (`icons/maya`), кнопки выглядят как на полке Maya P62 Assets — Hist, NH, Inve, RT, FT, BP с подписями; иначе используются иконки Blender. В узкой области она сворачивается в меню **Shelf**. Переключатель **Workbench Shelf** находится в **N → Mesh Workbench** и **N → UV Workbench → Workbench Options**. Для отображения панели в редакторе включите **Show Tool Settings**.
+
+Кнопки идут в порядке полки Maya P62 Assets. **Delete History** запекает результат модификаторов выделенных мешей (в Edit Mode — мешей в режиме редактирования) с подтверждением; модификаторы, скрытые во вьюпорте, тоже запекаются с их viewport-настройками. **Non-Deformer History** для выделенных мешей применяет поддерживаемые modeling-модификаторы от начала стека до первого деформера или неподдерживаемого модификатора. **Invert Selection** учитывает активный редактор. **Reset**, **Freeze** и **Center Pivot** используют команды Blender для сброса, применения трансформаций и установки origin в центр габаритов. Reset работает с любыми объектами (включая Empty); Freeze и Center Pivot обрабатывают поддерживаемые типы и сообщают, какие объекты пропущены.
+
+**Bake Pivot** использует позицию и ориентацию 3D Cursor, сохраняя мировые координаты геометрии и дочерних объектов. Неподходящие объекты пропускаются с сообщением. **Set to Face** задаёт нормали выделенным углам. **Contiguous Edges** расширяет выделение от выбранных рёбер, а **To Edge Perimeter** выбирает граничные рёбра. По умолчанию (Mapping Engine = Auto) обе команды работают локальным алгоритмом, повторяющим результат Maya, без задержки на запуск mayapy. Команды Maya используются только при явном выборе **Mapping Engine = Maya**.
 
 ### Marking menus в 3D-виде
 
@@ -47,7 +55,7 @@
 - клик без движения оставляет меню открытым; Esc закрывает;
 - каждый пункт — один шаг отмены (Z / Ctrl+Z).
 
-Меню само подстраивается под размер окна: длинный список не перекрывает кольцо, при нехватке места делится на колонки, подменю открывается сбоку от родителя, а в совсем маленьком окне меню целиком сдвигается туда, где помещается (курсор переносится в его центр).
+Меню само подстраивается под размер окна: длинный список не перекрывает кольцо, при нехватке места делится на колонки, подменю открывается сбоку от родителя, горизонтальные промежутки кольца уменьшаются при нехватке ширины. Если меню приходится сдвинуть целиком, курсор переносится в его центр. Когда кольцо не помещается, команды доступны списком с прокруткой. Клик открывает подменю, **Back** возвращает к предыдущему списку. В узком UV Editor боковая панель открывается по N, чтобы сохранить место для холста.
 
 ### UV Editor
 
@@ -59,7 +67,27 @@
 
 ![Панель UV Workbench](docs/images/uv-panel.png)
 
+### Mapping через установленную Maya
+
+**Shift+ПКМ → Mapping** в 3D-виде открывает Planar Map X/Y/Z, Planar, Cylindrical, Spherical, Automatic, Camera-Based и Normal-Based. Проекции также доступны в **UV Workbench → Create**.
+
+**Mapping Engine → Auto (Maya if installed)** запускает Autodesk Maya через локальный `mayapy` для Planar X/Y/Z, Planar, Cylindrical, Spherical, Automatic и Best Plane. Maya получает копию геометрии выбранных мешей, а в Blender записываются UV только выбранных граней текущей карты. Оси X/Y/Z указаны в системе Maya Y-up. У Automatic можно настроить число плоскостей и зазор, у Planar — направление и сохранение пропорций.
+
+Camera-Based и Normal-Based в пакетном режиме используют проекцию Blender. Для этих двух команд исходным видом служит текущий 3D View или выбранная геометрия соответственно. Профиль **Maya** требует нативного расчёта и сообщает, если команда требует Maya Viewport. Для ручного пути к движку можно задать переменную окружения `UV_WORKBENCH_MAYAPY`.
+
+### UV QA перед экспортом
+
+В **Edit Mode** откройте **UV Editor → N → UV Workbench → UV QA** и нажмите **Scan UVs**. Проверяются активные UV-карты редактируемых мешей, включая невыделенные грани. Скрытые грани пропускаются.
+
+- **Overlaps** находит пересечения с площадью, включая наложенные друг на друга острова. Общее ребро или вершина пересечением не считаются.
+- **Outside Tile** отмечает острова, которые выходят из разрешённых тайлов или пересекают границу между ними. **Image UDIMs** берёт список тайлов из активного UDIM-изображения, для обычного изображения используется 1001. **Single Tile** позволяет задать тайл вручную.
+- **Texel Density** сравнивает плотность каждого острова с целью в px/unit и допуском в процентах. Она рассчитывается по площади UV и поверхности в мировом масштабе при заданном размере карты. Вырожденные острова тоже отмечаются.
+
+Кнопки **Select Overlaps**, **Select Outside Tile**, **Select Texel Density** и **Select All Issues** повторяют проверку на текущих UV и выделяют целые проблемные острова. При выключенном UV Sync в 3D дополнительно выделяются грани этих островов, чтобы они стали видны в UV Editor.
+
 ### Anchor Point и Origin
+
+Чтобы поставить точку вручную, зажмите **D** в UV Editor и перетащите её ЛКМ. Отпустите D, чтобы применить, или нажмите Esc для отмены. В профиле **Maya Hybrid** по умолчанию D перемещает **Anchor Point** для поворота и масштаба. Пункт **N → UV Workbench → Transform → Hold D Edits** переключает D на **Origin** для команды Move to Origin.
 
 В ПКМ-меню UV Editor есть два радиальных подменю.
 
@@ -135,8 +163,8 @@
 
 | Клавиша | Действие |
 | --- | --- |
-| Shift + клик | Переключить выделение элемента |
-| **Двойной клик** по ребру | Выделить петлю. С Shift — добавить петлю |
+| Shift + клик | Добавить в UV Editor, переключить в 3D |
+| **Двойной клик** по ребру | Выделить петлю. С Shift — переключить выделение петли |
 | **Shift + .** ( > ) | Расширить выделение |
 | **Shift + ,** ( < ) | Сузить выделение |
 | **Ctrl+Shift + .** / **Ctrl+Shift + ,** | Расширить / сузить вдоль петли |
@@ -152,7 +180,7 @@
 | --- | --- |
 | **1** | Без сглаживания |
 | **2** | Сглаживание с каркасом |
-| **3** | Сглаживание (Subdivision, уровень 2) |
+| **3** | Сглаживание в 3D-виде (Subdivision, уровень 2) |
 | **4** | Каркас |
 | **5** | Затенение |
 | **6** | Затенение с текстурами |
@@ -168,7 +196,8 @@
 | **V** | Привязка к вершинам (точкам) |
 
 В UV Editor X и V включают привязку самого UV Editor (к сетке и к UV-точкам), настройки 3D-вида не трогаются. После отпускания всё возвращается как было.
-| **D** | Редактировать pivot: двигается только origin объекта |
+| **D** (3D View) | Редактировать origin объекта |
+| **D** (UV Editor) | Удерживать и тянуть ЛКМ. По умолчанию Anchor Point, можно выбрать Origin в Transform → Hold D Edits |
 
 ### Правка
 
@@ -181,12 +210,12 @@
 | **P** | Привязать к последнему выделенному (parent) |
 | **Shift+P** | Отвязать (unparent), положение сохраняется |
 | **Delete** / **Backspace** | Удалить: вершины и рёбра растворяются, грани удаляются, объекты удаляются |
-| **Ctrl+Delete** | Удалить рёбра вместе с вершинами |
+| **Ctrl+Delete** | Растворить рёбра и подходящие вершины (с двумя оставшимися рёбрами) |
 | **Ctrl+E** | Экструд, как в Maya. **E** тоже экструд |
 | **Ctrl+B** | Фаска (Bevel) |
 | **Ctrl+Shift+X** | Multi-Cut (Knife), в Edit Mode |
 | **Ctrl+Shift+Q** | Quad Draw (Poly Build), в Edit Mode |
-| **Ctrl+A** | Свойства объекта (аналог Attribute Editor) |
+| **Ctrl+A** | Свойства активного объекта в открытом Properties |
 | **Alt+V** | Воспроизвести анимацию |
 
 ### Скрыть и показать
@@ -243,7 +272,7 @@
 
 | Флажок | Где | Что делает |
 | --- | --- | --- |
-| **Maya Hotkeys** | N → Mesh Workbench / UV Workbench → Workbench Options | Включает клавиши Maya. Выключите — вернётся раскладка Blender |
+| **Keyboard Profile** | N → Mesh Workbench / UV Workbench → Workbench Options | **Maya Hybrid** или **UV Workbench Only**. Выбор хранится в сцене |
 | **Right-click Marking Menus** | там же | ПКМ / Shift+ПКМ / Ctrl+ПКМ открывают marking menus. Обычное контекстное меню Blender — пункт **Blender Context Menu** в ПКМ-меню |
 | **UV Workbench Mouse** | UV Workbench → Workbench Options | Режимы выделения, ограничения и порядок кликов в UV Editor как в Maya |
 
@@ -257,6 +286,9 @@
 
 ```
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_uv_shells.py
+Blender --background --factory-startup --python-exit-code 1 --python tests/test_uv_qa.py
+# The next test needs Autodesk Maya installed.
+Blender --background --factory-startup --python-exit-code 1 --python tests/test_maya_mapping.py
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_all_actions.py
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_marking_menus.py
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_anchor_origin.py
@@ -270,13 +302,18 @@ Blender --background --factory-startup --python-exit-code 1 --python tests/test_
 Blender --factory-startup --enable-event-simulate --python tests/gui_marking_menus.py -- OUTPUT_DIR
 Blender --factory-startup --enable-event-simulate --python tests/gui_anchor_selection.py -- OUTPUT_DIR
 Blender --enable-event-simulate --python tests/gui_maya_keys.py -- OUTPUT_DIR
+Blender --factory-startup --enable-event-simulate --python tests/gui_hotkey_regressions.py
+Blender --factory-startup --enable-event-simulate --python tests/gui_compact_menu.py
+Blender --factory-startup --enable-event-simulate --python tests/gui_hold_uv_point.py
 ```
 
 ## Ограничения
 
-- Unfold, Optimize, Layout и проекции считаются алгоритмами Blender — координаты могут отличаться от Maya.
+- Изоляция UV в Edit Mode использует скрытие граней меша. Скрытые грани пропадают также из 3D-вида до повторной команды.
+- Предпросмотр, созданный клавишами 2/3 с версии 1.5.5, действует только в 3D-виде. Если в старом файле есть модификатор `Maya Smooth Preview` из 1.5.4, проверьте его флажок рендера в Properties. По одному имени нельзя надёжно отличить его от обычного модификатора.
+
+- Unfold, Optimize и Layout считаются алгоритмами Blender — координаты могут отличаться от Maya.
 - Hotbox (удержание Space) не перенесён: короткое нажатие Space разворачивает окно.
 - Клавиши Maya без аналогов в Blender (T, Y, J, [ ], клавиши Hypershade и Node Editor) не назначены.
-- Если окно уже кольца с длинными подписями (например, подменю Origin в очень узком UV Editor), край крайней подписи может обрезаться на несколько пикселей.
 
 Подробный справочник по всем командам и отличиям от Maya — [docs/REFERENCE.md](docs/REFERENCE.md).

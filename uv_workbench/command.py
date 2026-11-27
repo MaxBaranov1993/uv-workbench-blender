@@ -7,7 +7,7 @@ import bpy
 from bpy.props import BoolProperty, FloatProperty, IntProperty, StringProperty
 from mathutils import Vector
 
-from . import edit
+from . import edit, maya_mapping, topology
 from .topology import EPSILON, edit_objects, leave_corner_selection, meshes, native_uv, selection_mode, set_mode, uv_area, window_region
 
 
@@ -24,6 +24,7 @@ ACTION_LABELS = {
     'SYMMETRIZE': 'Symmetrize UVs', 'CURVE_RESET': 'Reset Curve',
     'TEXEL_GET': 'Get Texel Density', 'TEXEL_SET': 'Set Texel Density',
     'AUTOMATIC': 'Automatic', 'NORMAL': 'Normal-Based', 'CYLINDER': 'Cylindrical', 'PLANAR': 'Planar',
+    'PLANAR_X': 'Planar Map X', 'PLANAR_Y': 'Planar Map Y', 'PLANAR_Z': 'Planar Map Z',
     'SPHERE': 'Spherical', 'BEST_PLANE': 'Best Plane', 'CAMERA': 'Camera-Based', 'CONTOUR': 'Contour Stretch',
     'AUTO_SEAMS': 'Auto-Seams', 'CUT': 'Cut', 'SHELL': 'Create UV Shell', 'SHELL_GRID': 'Create Shell (Grid)',
     'SEW': 'Sew', 'STITCH': 'Stitch Together',
@@ -46,7 +47,9 @@ ANCHOR_NAMES = ('Bottom Left', 'Bottom', 'Bottom Right', 'Left', 'Center', 'Righ
 
 
 def anchor_point(settings, points):
-    """The selection's anchor: one of nine bounding-box points (centre when none is chosen)."""
+    """A manually placed anchor or one of the selection's bounding-box points."""
+    if settings.custom_anchor_active:
+        return Vector(settings.pivot_uv)
     index = settings.pivot_anchor if settings.pivot_anchor >= 0 else 4
     return edit.box_point(edit.bounds(points), (index % 3) / 2, (index // 3) / 2)
 
@@ -56,15 +59,27 @@ def place_cursor(context, point):
     if space and space.type == 'IMAGE_EDITOR':
         space.cursor_location = point
         space.pivot_point = 'CURSOR'
+
+
+def place_anchor(context, point):
+    settings = context.scene.uv_workbench
+    settings.pivot_anchor = -1
+    # Keep writing the legacy property for callers of earlier versions.
+    settings.custom_anchor_uv = settings.pivot_uv = point
+    settings.custom_anchor_active = settings.pivot_manual = True
+    place_cursor(context, point)
+
+
 SELECT_ACTIONS = {'ALL', 'CLEAR', 'INVERSE', 'GROW', 'SHRINK', 'GROW_LOOP', 'SHRINK_LOOP'}
 TYPES = {'BACK', 'FRONT', 'OVERLAP', 'NON_OVERLAP', 'BORDER', 'UNMAPPED'}
-MAPPING = {'AUTOMATIC', 'NORMAL', 'CYLINDER', 'PLANAR', 'SPHERE', 'BEST_PLANE', 'CAMERA', 'CONTOUR'}
+MAPPING = maya_mapping.NATIVE_ACTIONS | {'NORMAL', 'CAMERA', 'CONTOUR'}
 ARRANGE = {'SNAP_AREA', 'SNAP_TOGETHER', 'SNAP_STACK', 'DISTRIBUTE_SHELLS', 'TARGET', 'ORIENT',
            'ORIENT_EDGE', 'STACK', 'UNSTACK', 'STACK_ORIENT', 'STACK_SIMILAR', 'GATHER', 'RANDOM',
            'LAYOUT_ALONG'}
 ACTION_OPTIONS = {
     'AUTOMATIC': ('smart_angle', 'layout_margin'),
     'NORMAL': ('projection_keep_aspect',),
+    'CAMERA': (),
     'PLANAR': ('projection_axis', 'projection_keep_aspect'),
     'CYLINDER': ('projection_axis',),
     'SPHERE': ('projection_axis',),
@@ -266,26 +281,39 @@ def camera_projection(context):
     raise ValueError("Open a 3D View or set the scene camera")
 
 
-def project(context, data, mode, action):
+def project(context, data, mode, action, maya_axis=None, *, viewport=False, whole_objects=False):
     s = context.scene.uv_workbench
+    if whole_objects:
+        faces = {m: m.all_faces for m in data}
+    elif viewport:
+        faces = {m: maya_mapping.viewport_faces(context, m.bm) for m in data}
+    else:
+        faces = {m: m.chosen_faces(mode) for m in data}
+    if not any(faces.values()):
+        raise ValueError("Select faces to project")
+
+    def solve(operator, **options):
+        if viewport:
+            with topology.temporary_mesh_faces(faces):
+                return native_uv(context, operator, viewport=True, **options)
+        return run_with_faces(context, data, mode, operator, **options)
+
     if action == 'AUTOMATIC':
-        run_with_faces(context, data, mode, 'smart_project', angle_limit=radians(s.smart_angle),
-                       margin_method='FRACTION', island_margin=s.layout_margin)
+        solve('smart_project', angle_limit=radians(s.smart_angle),
+              margin_method='FRACTION', island_margin=s.layout_margin)
     elif action in {'CYLINDER', 'SPHERE'}:
-        direction = 'ALIGN_TO_OBJECT' if s.projection_axis in {'AUTO', 'Z'} else 'VIEW_ON_EQUATOR'
         native = 'cylinder_project' if action == 'CYLINDER' else 'sphere_project'
         if s.projection_axis in {'X', 'Y'}:
             axis = int(s.projection_axis == 'Y')
-            for m in data:
-                faces = m.chosen_faces(mode)
-                corners = [l for f in faces for l in f.loops]
+            for m, picked in faces.items():
+                corners = [l for f in picked for l in f.loops]
                 if not corners:
                     continue
                 coords = [l.vert.co for l in corners]
                 center = sum(coords, Vector((0, 0, 0))) / len(coords)
                 from math import asin, atan2, pi
                 points = {}
-                for f in faces:
+                for f in picked:
                     values = []
                     for l in f.loops:
                         co = l.vert.co - center
@@ -299,35 +327,56 @@ def project(context, data, mode, action):
                     l[m.layer].uv = edit.normalize(p, box)
                 m.flush()
         else:
-            run_with_faces(context, data, mode, native, direction=direction, scale_to_bounds=True)
+            solve(native, direction='ALIGN_TO_OBJECT', scale_to_bounds=True)
     elif action == 'CONTOUR':
         targets = []
-        for m in data:
-            nodes = m.chosen_nodes(mode)
-            if not nodes:
+        for m, picked in faces.items():
+            if not picked:
                 continue
-            if mode in {'VERTEX', 'MESH_VERTEX'}:
+            anchors = set()
+            if not viewport and mode in {'VERTEX', 'MESH_VERTEX'}:
                 ids = m.selected_islands(mode)
                 if len(ids) != 1:
                     raise ValueError("Choose four corner UVs on one shell")
-                faces, _ = m.islands[ids[0]]
-                anchors = nodes
-            else:
-                faces = m.chosen_faces(mode)
-                anchors = set()
-            targets.append((m, edit.square_patch(m, faces, anchors, s.iterations)))
-        if not targets:
-            raise ValueError("Select a four-corner patch or four boundary UVs")
+                picked, _ = m.islands[ids[0]]
+                anchors = m.chosen_nodes(mode)
+            targets.append((m, edit.square_patch(m, picked, anchors, s.iterations)))
         for m, values in targets:
             for l, point in values.items():
                 l[m.layer].uv = point
             m.flush()
     else:
         camera = camera_projection(context) if action == 'CAMERA' else None
-        if not any(m.chosen_faces(mode) for m in data):
-            raise ValueError("Select faces to project")
-        for m in data:
-            edit.projection(m, mode, action, s, camera)
+        for m, picked in faces.items():
+            edit.projection(m, action, s, camera, faces=picked, maya_axis=maya_axis)
+
+
+MAYA_OPTIONS = {
+    'AUTOMATIC': ('maya_auto_planes', 'maya_auto_spacing'),
+    'PLANAR': ('maya_planar_axis', 'maya_keep_image_ratio'),
+    'BEST_PLANE': ('maya_keep_image_ratio',),
+}
+
+
+def run_mapping(context, action):
+    settings = context.scene.uv_workbench
+    # Contour Stretch is a local patch solver available with every engine setting.
+    executable = None if action == 'CONTOUR' else maya_mapping.engine_for(settings, action)
+    if executable:
+        return maya_mapping.project(context, action, executable)
+    was_object = context.mode == 'OBJECT'
+    viewport = was_object or not (context.area and context.area.ui_type == 'UV')
+    with topology.projection_edit_mode(context):
+        maya_axis = maya_mapping.AXIS_ACTIONS.get(action)
+        if maya_axis:
+            action = 'PLANAR'
+        data = meshes(context, create=True, include_unselected=viewport)
+        if not data:
+            raise ValueError("Show a mesh with a UV map in the UV Editor")
+        mode = None if viewport else selection_mode(context)
+        project(context, data, mode, action, maya_axis, viewport=viewport, whole_objects=was_object)
+        if settings.mapping_engine == 'AUTO' and action in {'CAMERA', 'NORMAL'} and maya_mapping.find_mayapy():
+            return "Used Blender projection. This Maya command requires a Maya viewport"
 
 
 def cut_sew(context, data, mode, action):
@@ -405,6 +454,8 @@ def make_curve(settings):
 
 def run(context, action, arg=0, x=0.0, y=0.0):
     s = context.scene.uv_workbench
+    if action in MAPPING:
+        return run_mapping(context, action)
     if action == 'CLEAR_SETTINGS':
         for key in list(s.keys()):
             del s[key]
@@ -423,7 +474,7 @@ def run(context, action, arg=0, x=0.0, y=0.0):
         toggle_checker(context)
         return
     if action == 'PIVOT_EDIT':
-        if not s.pivot_manual:
+        if not s.custom_anchor_active and not s.pivot_manual:
             m = meshes(context)
             mode = selection_mode(context)
             points = [mesh.coords(n) for mesh in m for n in mesh.chosen_nodes(mode)]
@@ -432,6 +483,7 @@ def run(context, action, arg=0, x=0.0, y=0.0):
         s.pivot_manual = True
         return
     if action == 'PIVOT_RESET':
+        s.custom_anchor_active = False
         s.pivot_manual = False
         s.pivot_anchor = -1
         if context.space_data and context.space_data.type == 'IMAGE_EDITOR':
@@ -447,11 +499,14 @@ def run(context, action, arg=0, x=0.0, y=0.0):
         s.origin_uv = space.cursor_location[:]
         return
     if action == 'CURSOR_TO_ORIGIN':
-        s.pivot_uv, s.pivot_manual = s.origin_uv[:], True
-        place_cursor(context, s.origin_uv[:])
+        if s.custom_anchor_active:
+            place_anchor(context, s.origin_uv[:])
+        else:
+            s.pivot_uv, s.pivot_manual = s.origin_uv[:], True
+            place_cursor(context, s.origin_uv[:])
         return
     mode = selection_mode(context)
-    data = meshes(context, create=action in MAPPING)
+    data = meshes(context)
     if not data and action != 'UNMAPPED':
         raise ValueError("Show a mesh with a UV map in the UV Editor")
     if action in SELECT_ACTIONS:
@@ -474,16 +529,18 @@ def run(context, action, arg=0, x=0.0, y=0.0):
         center = edit.box_point(edit.bounds(points), .5, .5)
         s.origin_uv = center
         if action == 'CENTER_ALL':
+            s.custom_anchor_active = False
             # Anchor = Center, and rotate / scale happen around that point.
             s.pivot_anchor = 4
             s.pivot_uv, s.pivot_manual = center, True
             place_cursor(context, center)
     elif action in {'ORIGIN_ANCHOR', 'ANCHOR_TO_ORIGIN'}:
-        if action == 'ANCHOR_TO_ORIGIN' and arg > 0:
-            s.pivot_anchor = arg - 1  # arg is anchor index + 1; 0 keeps the current anchor
         points = [m.coords(n) for m in data for n in m.chosen_nodes(mode)]
-        if not points:
+        if not points and (action != 'ORIGIN_ANCHOR' or not s.custom_anchor_active):
             raise ValueError("Select UV components first")
+        if action == 'ANCHOR_TO_ORIGIN' and arg > 0:
+            s.custom_anchor_active = False
+            s.pivot_anchor = arg - 1  # arg is anchor index + 1; 0 keeps the current anchor
         anchor = anchor_point(s, points)
         if action == 'ORIGIN_ANCHOR':
             s.origin_uv = anchor
@@ -494,10 +551,13 @@ def run(context, action, arg=0, x=0.0, y=0.0):
             edit.transform(context, data, mode, 'MOVE', *(Vector(s.origin_uv) - anchor), center=anchor)
         finally:
             s.move_snap = snap
-        if s.pivot_manual:
+        if s.custom_anchor_active:
+            place_anchor(context, s.origin_uv[:])
+        elif s.pivot_manual:
             s.pivot_uv = s.origin_uv[:]
             place_cursor(context, s.origin_uv[:])
     elif action == 'PIVOT':
+        s.custom_anchor_active = False
         s.pivot_anchor = arg
         s.pivot_manual = False
         points = [m.coords(n) for m in data for n in m.chosen_nodes(mode)]
@@ -541,8 +601,6 @@ def run(context, action, arg=0, x=0.0, y=0.0):
             m.flush()
     elif action.startswith('TEXEL'):
         edit.texel(context, data, mode, action == 'TEXEL_SET')
-    elif action in MAPPING:
-        project(context, data, mode, action)
     elif action in {'AUTO_SEAMS', 'CUT', 'SHELL', 'SHELL_GRID', 'SEW', 'STITCH'}:
         if not cut_sew(context, data, mode, action) and action not in {'SHELL', 'SHELL_GRID'}:
             raise ValueError("No eligible shared mesh edges were selected")
@@ -633,7 +691,9 @@ class UVW_OT_command(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return edit_poll(context)
+        return edit_poll(context) or bool(context.mode == 'OBJECT' and context.area
+                                         and context.area.type == 'VIEW_3D' and context.active_object
+                                         and context.active_object.type == 'MESH')
 
     @classmethod
     def description(cls, context, properties):
@@ -642,8 +702,15 @@ class UVW_OT_command(bpy.types.Operator):
 
     def draw(self, context):
         self.layout.label(text=ACTION_LABELS.get(self.action, self.bl_label))
-        for name in ACTION_OPTIONS.get(self.action, ()):
-            self.layout.prop(context.scene.uv_workbench, name)
+        settings = context.scene.uv_workbench
+        fields = ACTION_OPTIONS.get(self.action, ())
+        if self.action in MAPPING:
+            self.layout.prop(settings, "mapping_engine")
+            if self.action in maya_mapping.NATIVE_ACTIONS and settings.mapping_engine != 'BLENDER':
+                if settings.mapping_engine == 'MAYA' or maya_mapping.find_mayapy():
+                    fields = MAYA_OPTIONS.get(self.action, ())
+        for name in fields:
+            self.layout.prop(settings, name)
 
     def invoke(self, context, event):
         if event.shift or self.options:
@@ -654,11 +721,15 @@ class UVW_OT_command(bpy.types.Operator):
         return self.execute(context)
 
     def execute(self, context):
+        if context.mode == 'OBJECT' and self.action not in MAPPING:
+            return {'CANCELLED'}
         try:
             message = run(context, self.action, self.arg, self.x, self.y)
         except (ValueError, RuntimeError) as error:
             self.report({'WARNING'}, str(error))
             return {'CANCELLED'}
+        if self.action in {'PIVOT', 'PIVOT_EDIT', 'PIVOT_RESET', 'CENTER_ALL', 'ANCHOR_TO_ORIGIN', 'CURSOR_TO_ORIGIN'}:
+            context.scene.update_tag()
         if message:
             self.report({'INFO'}, message)
         return {'FINISHED'}

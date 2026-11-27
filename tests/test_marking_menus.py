@@ -21,7 +21,6 @@ from uv_workbench.topology import selection_mode, window_region
 EXPECTED = ("Select", "select", "needs", "Choose", "Show", "Open", "poll() failed", "No ", "Enter", "could not",
             "unavailable", "patch", "single shell", "Point at", "two mesh", "at least", "Exit the active tool",
             "UV map", "no longer present", "eligible", "projection", "behind",
-            "WorkSpaceTool.setup",  # tool switching needs a window's keymaps; works in the UI, not in --background
             "knife project", "Knife Project", "other selected")
 
 
@@ -95,7 +94,7 @@ def reset(context, obj, mode='OBJECT', mesh_mode='FACE'):
         bmesh.update_edit_mesh(obj.data)
 
 
-MODAL_OR_POPUP = ('wm.call_menu', 'uv_workbench.tool', 'uv_workbench.target_weld', 'uv_workbench.model',
+MODAL_OR_POPUP = ('wm.call_menu', 'wm.tool_set_by_id', 'uv_workbench.tool', 'uv_workbench.target_weld', 'uv_workbench.model',
                   'transform.', 'mesh.offset_edge_loops_slide', 'mesh.duplicate_move', 'image.open',
                   'uv.export_layout', 'uv_workbench.uv_set')
 
@@ -147,6 +146,7 @@ def run():
 
         def prepare():
             reset(context, obj, state, sub_mode if space == 'VIEW_3D' else 'FACE')
+            context.scene.uv_workbench.mapping_engine = 'BLENDER'
             if space == 'UV':
                 with context.temp_override(area=area, region=window_region(area)):
                     context.tool_settings.use_uv_select_sync = False

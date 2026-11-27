@@ -3,9 +3,9 @@
 bl_info = {
     "name": "UV Workbench",
     "author": "UV Workbench contributors",
-    "version": (1, 5, 4),
+    "version": (1, 8, 2),
     "blender": (5, 2, 0),
-    "location": "3D View and UV Editor > Right Mouse / Sidebar",
+    "location": "3D View and UV Editor > Tool Header / Right Mouse / Sidebar",
     "description": "UV editing, modeling tools, and context-sensitive marking menus",
     "category": "UV",
 }
@@ -18,21 +18,21 @@ from bpy.props import BoolProperty, PointerProperty
 
 # F3 → Reload Scripts re-imports only this file; reload the submodules too (dependencies first),
 # otherwise the old panel and menu code keeps running until Blender restarts.
-for _name in ("settings", "topology", "edit", "command", "interaction", "icons", "ui", "uv_sets", "modeling",
-              "viewport_shells", "mm_engine", "marking", "mm_menus", "navigation", "sidebar", "maya_keys"):
+for _name in ("settings", "topology", "edit", "maya_mapping", "command", "interaction", "icons", "uv_qa", "ui", "uv_sets", "modeling",
+              "viewport_shells", "mm_engine", "marking", "mm_menus", "navigation", "sidebar", "maya_keys", "paint_select", "shelf"):
     _module = sys.modules.get(f"{__name__}.{_name}")
     if _module is not None:
         importlib.reload(_module)
 
-from . import (command, icons, interaction, marking, maya_keys, modeling, navigation, settings, sidebar, ui, uv_sets,
-               viewport_shells)
+from . import (command, icons, interaction, marking, maya_keys, modeling, navigation, paint_select, settings, shelf, sidebar,
+               ui, uv_sets, uv_qa, viewport_shells)
 
 
 _CLASSES = (
     settings.UVW_Preset, settings.UVW_Settings, command.UVW_OT_command, command.UVW_OT_mode,
     command.UVW_OT_presets, interaction.UVW_OT_mouse_select, interaction.UVW_OT_tool, uv_sets.UVW_OT_uv_set,
-    viewport_shells.UVW_OT_viewport_shell_select,
-) + ui.classes + modeling.classes + marking.classes + navigation.classes + maya_keys.classes
+    viewport_shells.UVW_OT_viewport_shell_select, interaction.UVW_OT_hold_point,
+) + uv_qa.classes + ui.classes + modeling.classes + marking.classes + navigation.classes + maya_keys.classes + paint_select.classes + shelf.classes
 _KEYMAPS = []
 
 
@@ -42,13 +42,15 @@ def register_keymaps():
         return
     # Maya hotkeys first: items added later with head=True are evaluated before them.
     maya_keys.register_keymaps(config, _KEYMAPS)
+    paint_select.register_keymaps(config, _KEYMAPS)
     km = config.keymaps.new(name="UV Editor", space_type='EMPTY')
+    item = km.keymap_items.new("uv_workbench.hold_point", 'D', 'PRESS', head=True)
+    _KEYMAPS.append((km, item))
     for key, mode, alt in (('F9', 'MESH_VERTEX', False), ('F10', 'EDGE', False), ('F11', 'FACE', False),
                            ('F12', 'VERTEX', False), ('F12', 'ISLAND', True)):
         for ctrl, shift in ((False, False), (True, False), (True, True)):
-            item = km.keymap_items.new("uv_workbench.mode", key, 'PRESS', alt=alt, ctrl=ctrl, shift=shift, head=True)
-            item.properties.mode = mode
-            _KEYMAPS.append((km, item))
+            maya_keys.bind(_KEYMAPS, km, key, op="uv_workbench.mode", props={"mode": mode},
+                           alt=alt, ctrl=ctrl, shift=shift)
     for button in ('LEFTMOUSE', 'MIDDLEMOUSE'):
         for ctrl, shift in ((False, False), (True, False), (False, True), (True, True)):
             item = km.keymap_items.new("uv_workbench.mouse_select", button, 'PRESS', ctrl=ctrl, shift=shift, head=True)
@@ -72,9 +74,7 @@ def register_keymaps():
     # A stays Blender's Select All (by request); Cmd+A selects all too.
     for keymap, operator in ((object_mode, "object.select_all"), (edit_mesh, "mesh.select_all"),
                              (km, "uv.select_all")):
-        item = keymap.keymap_items.new(operator, 'A', 'PRESS', oskey=True, head=True)
-        item.properties.action = 'SELECT'
-        _KEYMAPS.append((keymap, item))
+        maya_keys.bind(_KEYMAPS, keymap, 'A', op=operator, props={"action": "SELECT"}, oskey=True)
     view = config.keymaps.new(name="3D View", space_type='VIEW_3D')
     for keymap in (view, object_mode, edit_mesh, km):
         bindings = [('F', False, 'SELECTED')]
@@ -100,14 +100,19 @@ def register():
     for cls in _CLASSES:
         bpy.utils.register_class(cls)
     bpy.types.Scene.uv_workbench = PointerProperty(type=settings.UVW_Settings)
+    bpy.types.WindowManager.uv_workbench_qa = PointerProperty(type=uv_qa.UVW_QA_Report, options={'SKIP_SAVE'})
     bpy.types.WindowManager.uv_workbench_tool_running = BoolProperty(options={'SKIP_SAVE'})
     modeling.register_icons()
     icons.register()
     register_keymaps()
     sidebar.register()
+    shelf.register()
 
 
 def unregister():
+    interaction.end_point_edits()
+    maya_keys.restore_holds()
+    shelf.unregister()
     sidebar.unregister()
     modeling.unregister_icons()
     icons.unregister()
@@ -116,6 +121,7 @@ def unregister():
         km.keymap_items.remove(item)
     _KEYMAPS.clear()
     bpy.context.window_manager.keyconfigs.update()
+    del bpy.types.WindowManager.uv_workbench_qa
     del bpy.types.WindowManager.uv_workbench_tool_running
     del bpy.types.Scene.uv_workbench
     for cls in reversed(_CLASSES):

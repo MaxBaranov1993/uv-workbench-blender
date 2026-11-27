@@ -157,6 +157,7 @@ class UVW_PT_transform(UVW_PT_base, bpy.types.Panel):
         s = context.scene.uv_workbench
         pivot = self.layout.box()
         pivot.label(text="Pivot")
+        pivot.prop(s, "d_point_target")
         pivot.prop(s, "pivot_source", expand=True)
         if s.pivot_source == 'AREA':
             area_fields(pivot, s, "pivot")
@@ -263,6 +264,7 @@ class UVW_PT_create(UVW_PT_base, bpy.types.Panel):
     bl_options = {'DEFAULT_CLOSED'}
 
     def draw(self, context):
+        self.layout.prop(context.scene.uv_workbench, "mapping_engine")
         for left, right in (('AUTOMATIC', 'NORMAL'), ('CYLINDER', 'PLANAR'),
                             ('SPHERE', 'BEST_PLANE'), ('CAMERA', 'CONTOUR')):
             pair(self.layout, left, right)
@@ -364,6 +366,33 @@ class UVW_PT_arrange(UVW_PT_base, bpy.types.Panel):
         row.prop(s, "layout_axis", expand=True)
 
 
+class UVW_PT_qa(UVW_PT_base, bpy.types.Panel):
+    bl_idname = "UVW_PT_qa"
+    bl_label = "UV QA"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    def draw(self, context):
+        from .uv_qa import CHECKS
+
+        layout = self.layout
+        s = context.scene.uv_workbench
+        layout.prop(s, "qa_tile_source")
+        if s.qa_tile_source == 'SINGLE':
+            layout.prop(s, "qa_tile")
+        layout.prop(s, "map_size", text="Map Size (px)")
+        layout.prop(s, "texel_density", text="Target (px/unit)")
+        layout.prop(s, "qa_density_tolerance")
+        layout.operator("uv_workbench.qa_scan", icon='VIEWZOOM')
+        report = context.window_manager.uv_workbench_qa
+        scanned = report.scene == context.scene
+        if scanned:
+            layout.label(text=f"Last scan · {report.islands} islands")
+        for key, label, _ in CHECKS:
+            count = f"  ({getattr(report, key.lower())})" if scanned else ""
+            layout.operator("uv_workbench.qa_select", text=f"Select {label}{count}").check = key
+        layout.operator("uv_workbench.qa_select", text="Select All Issues").check = 'ALL'
+
+
 class UVW_PT_sets(UVW_PT_base, bpy.types.Panel):
     bl_idname = "UVW_PT_sets"
     bl_label = "UV Sets"
@@ -407,7 +436,9 @@ class UVW_PT_options(UVW_PT_base, bpy.types.Panel):
         layout = self.layout
         layout.prop(s, "interaction")
         layout.prop(s, "marking_enabled")
-        layout.prop(s, "navigation_hotkeys")
+        layout.prop(s, "shelf_enabled")
+        layout.prop(s, "keyboard_profile")
+        layout.prop(s, "paint_select_radius")
         for label, fields in (
             ("Symmetry", ("sym_uv_axis", "sym_center", "sym_side", "sym_tolerance", "topo_axis")),
             ("Brush and Lattice", ("brush_radius", "brush_strength", "lattice_u", "lattice_v")),
@@ -461,5 +492,5 @@ def preset_menu(kind):
 
 classes = tuple(map(preset_menu, PRESET_DEFAULTS)) + (
     UVW_PT_selection, UVW_PT_pins, UVW_PT_types, UVW_PT_soft, UVW_PT_transform, UVW_PT_brushes,
-    UVW_PT_create, UVW_PT_cut, UVW_PT_unfold, UVW_PT_align, UVW_PT_arrange, UVW_PT_sets, UVW_PT_display, UVW_PT_options,
+    UVW_PT_create, UVW_PT_cut, UVW_PT_unfold, UVW_PT_align, UVW_PT_arrange, UVW_PT_qa, UVW_PT_sets, UVW_PT_display, UVW_PT_options,
 )
