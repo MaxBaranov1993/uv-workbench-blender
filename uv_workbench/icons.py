@@ -1,9 +1,10 @@
-"""Maya UV Toolkit icons for the sidebar.
+"""Icons for the UV Toolkit sidebar, the marking menus and the Workbench shelf.
 
-The PNGs in icons/maya were exported from the local Maya 2026 install with
-``resourceManager -saveAs``. They are Autodesk artwork for personal use with a licensed
-Maya; do not redistribute that folder. Every button falls back to a Blender icon when a
-file is missing.
+icons/workbench holds the add-on's own artwork (drawn by tools/make_workbench_icons.py) and is
+published. icons/maya is optional: PNGs exported from a local, licensed Maya 2026 with
+``resourceManager -saveAs`` under the same names. They are Autodesk artwork for personal use, never
+published (git-ignored); when present they replace the matching Workbench icons. Every button falls
+back to a Blender icon when neither file exists.
 """
 
 from pathlib import Path
@@ -12,6 +13,7 @@ import bpy
 import bpy.utils.previews
 
 _SET = None
+WORKBENCH_FOLDER = Path(__file__).with_name("icons") / "workbench"
 FOLDER = Path(__file__).with_name("icons") / "maya"
 
 ACTION_ICONS = {
@@ -57,8 +59,11 @@ SHELL_ARROWS = {0: "nudgeRight", 1: "nudgeLeft", 2: "nudgeUp", 3: "nudgeDown"}
 def register():
     global _SET
     _SET = bpy.utils.previews.new()
-    if FOLDER.is_dir():
-        for path in FOLDER.glob("*.png"):
+    # Later folders win: local Maya artwork, when installed, replaces the Workbench drawing.
+    paths = {path.stem: path for folder in (WORKBENCH_FOLDER, FOLDER) if folder.is_dir()
+             for path in sorted(folder.glob("*.png"))}
+    if paths:
+        for path in paths.values():
             # force_reload: after Reload Scripts or disabling/enabling the add-on Blender may still hold
             # the freed previews of the previous collection for these paths. Reading the sizes loads the
             # pixels now; deferred loading never finished in the tool header and the shelf showed blank

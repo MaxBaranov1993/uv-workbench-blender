@@ -459,7 +459,7 @@ def draw_buttons(layout, context, compact=False):
         row = layout.row(align=True)
         row.enabled = (key in TRANSFORM_ACTIONS or context.mode == 'EDIT_MESH'
                        or (context.mode == 'OBJECT' and key not in {'CONTIGUOUS', 'PERIMETER'}))
-        # Maya P62 shelf artwork (icons/maya/shelf_*.png, local only) with a Blender icon fallback.
+        # Workbench shelf artwork (icons/workbench, or local Maya icons/maya) with a Blender icon fallback.
         maya_icon = icons.get("shelf_" + key.lower())
         text = label if compact else ""
         if maya_icon:
