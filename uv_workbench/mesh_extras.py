@@ -26,7 +26,8 @@ ACTIONS = (
     ('CUT_OUT', "Cut Out", "Delete the surface of the active mesh outside the other selected meshes"),
     ('SLICE', "Slice", "Split the active mesh into separate shells where the other selected meshes cut it"),
     ('PROJECT_CURVE', "Project Curve on Mesh", "Create curves that lie on the selected mesh from the selected curves"),
-    ('INVISIBLE', "Assign Invisible Faces", "Hide the selected faces, or show hidden faces when nothing is selected"),
+    ('INVISIBLE', "Assign Invisible Faces",
+     "Make the selected faces invisible outside Edit Mode and in renders; again on invisible faces shows them"),
     ('DUPLICATE_EDGES', "Duplicate Edges", "Copy the selected edges as loose edges and move the copy"),
     ('DELETE_UVS', "Delete UVs", "Collapse the UVs of the faces touched by the 3D selection to 0, 0 (unmapped)"),
 )
@@ -96,6 +97,8 @@ def merge_edges(context):
             continue
         if len(edges) != 2 or not all(e.is_boundary for e in edges):
             raise ValueError("Select exactly two border edges")
+        if set(edges[0].link_faces) & set(edges[1].link_faces):
+            raise ValueError("Select two border edges of different faces: merging these would collapse the face")
         (a1, a2), (b1, b2) = (tuple(e.verts) for e in edges)
         shared = set(edges[0].verts) & set(edges[1].verts)
         if shared:
@@ -234,7 +237,11 @@ def boolean_piece(context, target, cutter, operation):
     attribute.data.foreach_set("value", [True] * len(data.polygons))
     scratch = bpy.data.objects.new("Boolean scratch", data)
     context.scene.collection.objects.link(scratch)
-    scratch.matrix_world = target.matrix_world
+    # Same parent chain as the target: a plain world matrix cannot hold a sheared (non-uniformly scaled) parent.
+    scratch.parent, scratch.parent_type = target.parent, target.parent_type
+    scratch.parent_bone = target.parent_bone
+    scratch.matrix_parent_inverse = target.matrix_parent_inverse
+    scratch.matrix_basis = target.matrix_basis
     try:
         modifier = scratch.modifiers.new("Boolean", 'BOOLEAN')
         modifier.operation, modifier.object, modifier.solver = operation, cutter, 'EXACT'
@@ -284,6 +291,9 @@ def destructive_boolean(context, kind):
     if (context.mode != 'OBJECT' or target is None or target.type != 'MESH' or not target.select_get()
             or not cutters):
         raise ValueError("In Object Mode select the cutters, then the mesh to cut last (active)")
+    if target.data.users > 1:
+        raise ValueError(f"{target.name} shares its mesh with {target.data.users - 1} other objects: "
+                         "make it single user first (Object → Relations)")
     if target.data.shape_keys:
         raise ValueError(f"{target.name} has shape keys: apply or remove them first")
     if any(m.show_viewport for m in target.modifiers):
@@ -310,7 +320,7 @@ def destructive_boolean(context, kind):
             bpy.data.objects.remove(scratch, do_unlink=True)
             bpy.data.meshes.remove(mesh)
     old = target.data
-    result.name = old.name
+    name = old.name
     for key in old.keys():
         result[key] = old[key]
         try:
@@ -323,6 +333,7 @@ def destructive_boolean(context, kind):
     target.data = result
     if not old.users:
         bpy.data.meshes.remove(old)
+    result.name = name  # after the old mesh is gone, so the name stays without a .001 suffix
     for obj in cutters:
         obj.hide_set(True)  # Maya hides the input meshes
         obj.hide_render = True
@@ -334,8 +345,18 @@ def destructive_boolean(context, kind):
 def sampled_splines(context, curve, step):
     """World-space polylines along the evaluated curve (Bezier and NURBS shapes as Blender draws them),
     split so no piece is longer than `step`, and whether each is closed."""
+    # The centre line only: a copy without bevel, extrusion or fill (to_mesh would give that surface).
+    data = curve.data.copy()
+    data.bevel_depth = data.extrude = data.offset = 0
+    data.bevel_mode = 'ROUND'
+    data.bevel_object = data.taper_object = None
+    if data.dimensions == '2D':
+        data.fill_mode = 'NONE'
+    scratch = bpy.data.objects.new("Curve scratch", data)
+    context.scene.collection.objects.link(scratch)
+    scratch.matrix_world = curve.matrix_world
     graph = context.evaluated_depsgraph_get()
-    evaluated = curve.evaluated_get(graph)
+    evaluated = scratch.evaluated_get(graph)
     mesh = evaluated.to_mesh()
     try:
         world = curve.matrix_world
@@ -363,6 +384,8 @@ def sampled_splines(context, curve, step):
             chains.append(([points[i] for i in chain], closed))
     finally:
         evaluated.to_mesh_clear()
+        bpy.data.objects.remove(scratch, do_unlink=True)
+        bpy.data.curves.remove(data)
     for line, closed in chains:
         ends = list(zip(line, line[1:])) + ([(line[-1], line[0])] if closed else [])
         dense = [line[0]]
@@ -406,7 +429,7 @@ def project_curves(context):
         if hit is None:
             hit = tree.find_nearest(local)[0]
         return surface.matrix_world @ hit if hit is not None else world
-    size = max(evaluated.dimensions) * max(surface.matrix_world.to_scale()) or 1.0
+    size = max(evaluated.dimensions) or 1.0  # dimensions already include the object's scale
     lines = [(curve, [(list(map(onto, line)), closed) for line, closed in sampled_splines(context, curve, size / 128)
                       if len(line) > 1])
              for curve in curves]
@@ -438,12 +461,58 @@ def project_curves(context):
 
 # --------------------------------------------------------------------------- faces
 
+INVISIBLE = "uvw_invisible"
+INVISIBLE_GROUP = "UVW Invisible Faces"
+INVISIBLE_MODIFIER = "Invisible Faces"
+
+
+def invisible_group():
+    """Geometry Nodes group that deletes the faces flagged invisible (Object Mode and render)."""
+    group = bpy.data.node_groups.get(INVISIBLE_GROUP)
+    if group is not None and group.bl_idname == 'GeometryNodeTree':
+        return group
+    group = bpy.data.node_groups.new(INVISIBLE_GROUP, 'GeometryNodeTree')
+    group.interface.new_socket("Geometry", in_out='INPUT', socket_type='NodeSocketGeometry')
+    group.interface.new_socket("Geometry", in_out='OUTPUT', socket_type='NodeSocketGeometry')
+    nodes, links = group.nodes, group.links
+    source, result = nodes.new('NodeGroupInput'), nodes.new('NodeGroupOutput')
+    flag = nodes.new('GeometryNodeInputNamedAttribute')
+    flag.data_type = 'BOOLEAN'
+    flag.inputs["Name"].default_value = INVISIBLE
+    delete = nodes.new('GeometryNodeDeleteGeometry')
+    delete.domain = 'FACE'
+    links.new(source.outputs[0], delete.inputs["Geometry"])
+    links.new(flag.outputs["Attribute"], delete.inputs["Selection"])
+    links.new(delete.outputs[0], result.inputs[0])
+    source.location, flag.location, delete.location, result.location = (-400, 0), (-400, -150), (-150, 0), (100, 0)
+    return group
+
+
 def invisible_faces(context):
+    """Maya Assign Invisible Faces: the selected faces disappear outside Edit Mode and in renders; assigning
+    already invisible faces again makes them visible."""
     if context.mode != 'EDIT_MESH':
         raise ValueError("Select faces in Edit Mode")
-    if any(o.data.total_face_sel for o in context.objects_in_mode_unique_data if o.type == 'MESH'):
-        return bpy.ops.mesh.hide(unselected=False)
-    return bpy.ops.mesh.reveal(select=False)
+    changed = 0
+    for obj, bm in edit_meshes(context):
+        if not any(f.select and not f.hide for f in bm.faces):
+            continue
+        # Adding the layer rebuilds the face data: collect the faces afterwards.
+        layer = bm.faces.layers.bool.get(INVISIBLE) or bm.faces.layers.bool.new(INVISIBLE)
+        faces = [f for f in bm.faces if f.select and not f.hide]
+        value = not all(f[layer] for f in faces)
+        for f in faces:
+            f[layer] = value
+        bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+        modifier = obj.modifiers.get(INVISIBLE_MODIFIER)
+        if modifier is None or modifier.type != 'NODES':
+            modifier = obj.modifiers.new(INVISIBLE_MODIFIER, 'NODES')
+        modifier.node_group = invisible_group()
+        modifier.show_in_editmode = False  # keep them editable, like Maya's component display
+        changed += len(faces)
+    if not changed:
+        raise ValueError("Select faces to make invisible or visible again")
+    return f"Toggled {changed} invisible faces"
 
 
 def duplicate_edges(context):
@@ -503,8 +572,7 @@ def run(context, action):
     if action == 'PROJECT_CURVE':
         return project_curves(context)
     if action == 'INVISIBLE':
-        invisible_faces(context)
-        return None
+        return invisible_faces(context)
     if action == 'DUPLICATE_EDGES':
         duplicate_edges(context)
         if context.area and context.area.type == 'VIEW_3D' and context.window:

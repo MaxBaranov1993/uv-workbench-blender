@@ -144,7 +144,7 @@ def model(context, action, operation='DIFFERENCE', interactive=False):
     if action == 'SMART_EXTRUDE':
         if not face:
             raise ValueError("Select faces for manifold extrusion")
-        return bpy.ops.view3d.edit_mesh_extrude_manifold('INVOKE_DEFAULT')
+        return bpy.ops.view3d.edit_mesh_extrude_manifold_normal('INVOKE_DEFAULT')
     if action == 'BEVEL':
         kind = 'VERTICES' if vertex and not (edge or face) else 'EDGES'
         return bpy.ops.mesh.bevel(invocation, affect=kind, offset=.1 if not interactive else 0.0)

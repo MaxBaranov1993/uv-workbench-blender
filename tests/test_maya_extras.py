@@ -219,10 +219,21 @@ for f in bm.faces:
     f.select_set(f.index == 0)
 bmesh.update_edit_mesh(cube.data)
 assert extra('INVISIBLE') == {'FINISHED'}
-assert sum(f.hide for f in bm_of(cube).faces) == 1
-assert extra('INVISIBLE') == {'FINISHED'}  # nothing selected: shows them again
-assert not any(f.hide for f in bm_of(cube).faces)
-print('PASS Assign Invisible Faces hides and shows faces', flush=True)
+
+
+def visible_faces(o):
+    graph = ctx.evaluated_depsgraph_get()
+    return len(o.evaluated_get(graph).data.polygons)
+
+
+bpy.ops.object.mode_set(mode='OBJECT')
+assert visible_faces(cube) == 5 and len(cube.data.polygons) == 6
+bpy.ops.object.mode_set(mode='EDIT')
+assert extra('INVISIBLE') == {'FINISHED'}  # the same faces again: visible
+bpy.ops.object.mode_set(mode='OBJECT')
+assert visible_faces(cube) == 6
+bpy.ops.object.mode_set(mode='EDIT')
+print('PASS Assign Invisible Faces removes faces outside Edit Mode and toggles back', flush=True)
 bm = bm_of(cube)
 for f in bm.faces:
     f.select_set(f.index == 2)
@@ -615,4 +626,121 @@ bmesh.update_edit_mesh(grid.data)
 bpy.ops.object.mode_set(mode='OBJECT')
 assert in_view(lambda: bpy.ops.uv_workbench.command(action='CONTOUR')) in ({'FINISHED'}, {'CANCELLED'})
 print('PASS Contour Stretch on a mesh with a hidden face does not crash', flush=True)
+
+# Claude Opus / Fable review regressions.
+clear()
+in_view(lambda: bpy.ops.mesh.primitive_plane_add(size=4))
+plane = ctx.object
+plane.data.name = 'TargetMesh'
+in_view(lambda: bpy.ops.mesh.primitive_cube_add(size=1))
+plane.select_set(True)
+ctx.view_layer.objects.active = plane
+assert extra('HOLE_PUNCH') == {'FINISHED'} and plane.data.name == 'TargetMesh', plane.data.name
+print('PASS Boolean keeps the mesh name', flush=True)
+
+clear()
+in_view(lambda: bpy.ops.mesh.primitive_plane_add(size=4))
+plane = ctx.object
+twin = plane.copy()
+ctx.collection.objects.link(twin)
+in_view(lambda: bpy.ops.mesh.primitive_cube_add(size=1))
+plane.select_set(True)
+ctx.view_layer.objects.active = plane
+assert extra('HOLE_PUNCH') == {'CANCELLED'} and plane.data is twin.data
+print('PASS Boolean refuses a mesh shared with other objects', flush=True)
+
+clear()
+empty = bpy.data.objects.new('Parent', None)
+ctx.collection.objects.link(empty)
+empty.scale = (3, 1, 1)
+in_view(lambda: bpy.ops.mesh.primitive_plane_add(size=2))
+plane = ctx.object
+plane.parent = empty
+plane.rotation_euler.z = radians(45)
+in_view(lambda: bpy.ops.mesh.primitive_cube_add(size=1, location=(1.5, 0, 0)))
+cutter = ctx.object
+ctx.view_layer.update()
+reference = plane.copy()
+reference.data = plane.data.copy()
+ctx.collection.objects.link(reference)
+mod = reference.modifiers.new('B', 'BOOLEAN')
+mod.object, mod.operation, mod.solver = cutter, 'DIFFERENCE', 'EXACT'
+graph = ctx.evaluated_depsgraph_get()
+expected = {tuple(round(c, 4) for c in v.co) for v in reference.evaluated_get(graph).data.vertices if abs(v.co.z) < 1e-5}
+bpy.data.objects.remove(reference, do_unlink=True)
+in_view(lambda: bpy.ops.object.select_all(action='DESELECT'))
+cutter.select_set(True)
+plane.select_set(True)
+ctx.view_layer.objects.active = plane
+assert extra('HOLE_PUNCH') == {'FINISHED'}
+got = {tuple(round(c, 4) for c in v.co) for v in plane.data.vertices}
+assert got == expected and len(got) > 4, (sorted(got), sorted(expected))
+print('PASS Hole Punch under a non-uniformly scaled parent cuts where the Boolean modifier does', flush=True)
+
+clear()
+in_view(lambda: bpy.ops.mesh.primitive_plane_add(size=1))
+quad = ctx.object
+bpy.ops.object.mode_set(mode='EDIT')
+ctx.tool_settings.mesh_select_mode = (False, True, False)
+bm = bm_of(quad)
+edges = sorted(bm.edges, key=lambda e: e.index)
+for e in bm.edges:
+    e.select_set(False)
+first = edges[0]
+opposite = next(e for e in edges if not set(e.verts) & set(first.verts))
+first.select_set(True)
+opposite.select_set(True)
+bmesh.update_edit_mesh(quad.data)
+assert extra('MERGE_EDGES') == {'CANCELLED'} and len(bm_of(quad).faces) == 1
+print('PASS Merge Edge Tool refuses two edges of the same face', flush=True)
+
+clear()
+in_view(lambda: bpy.ops.mesh.primitive_uv_sphere_add(radius=1, segments=64, ring_count=32))
+sphere = ctx.object
+sphere.scale = (100, 100, 100)
+sphere.data.transform(__import__('mathutils').Matrix.Scale(.01, 4))
+in_view(lambda: bpy.ops.curve.primitive_bezier_circle_add(radius=.5, location=(0, 0, 3)))
+circle = ctx.object
+circle.data.bevel_depth = .1
+circle.data.fill_mode = 'FULL'
+sphere.select_set(True)
+ctx.view_layer.objects.active = sphere
+assert extra('PROJECT_CURVE') == {'FINISHED'}
+spline = ctx.object.data.splines[0]
+points = [ctx.object.matrix_world @ p.co.to_3d() for p in spline.points]
+assert len(ctx.object.data.splines) == 1 and spline.use_cyclic_u and 50 < len(points) < 2000, len(points)
+assert all(abs(p.length - 1) < .02 for p in points)
+print(f'PASS Project Curve uses the centre line of a bevelled curve; {len(points)} samples on a scaled mesh', flush=True)
+
+clear()
+for x in (0, 3):
+    in_view(lambda: bpy.ops.mesh.primitive_cube_add(location=(x, 0, 0)))
+    ctx.object.data.uv_layers.remove(ctx.object.data.uv_layers[0])
+a, b = [o for o in bpy.data.objects]
+for o in (a, b):
+    o.select_set(True)
+ctx.view_layer.objects.active = a
+bpy.ops.object.mode_set(mode='EDIT')
+ctx.tool_settings.mesh_select_mode = (False, False, True)
+for o, pick_face in ((a, True), (b, False)):
+    bm = bm_of(o)
+    for f in bm.faces:
+        f.select_set(pick_face and f.index == 0)
+    bmesh.update_edit_mesh(o.data)
+assert in_view(lambda: bpy.ops.uv_workbench.command(action='PLANAR_X')) == {'FINISHED'}
+bpy.ops.object.mode_set(mode='OBJECT')
+assert [l.name for l in a.data.uv_layers] == ['UVMap'] and not b.data.uv_layers, (a.data.uv_layers.keys(), b.data.uv_layers.keys())
+print('PASS Projection names a new UV map "UVMap" and adds none to an Edit Mode mesh with nothing selected', flush=True)
+
+clear()
+in_view(lambda: bpy.ops.mesh.primitive_cube_add())
+bpy.ops.object.mode_set(mode='EDIT')
+ctx.tool_settings.mesh_select_mode = (False, False, True)
+in_view(lambda: bpy.ops.mesh.select_all(action='DESELECT'))
+bm = bm_of(ctx.object)
+bm.faces.ensure_lookup_table()
+bm.faces[0].select_set(True)
+bmesh.update_edit_mesh(ctx.object.data)
+result = in_view(lambda: bpy.ops.uv_workbench.model(action='SMART_EXTRUDE'))
+print('PASS Smart Extrude starts (', result, ')', flush=True)
 print('RESULT extras passed', flush=True)

@@ -91,7 +91,7 @@ class UVTopology:
         self.all_faces = tuple(f for f in self.bm.faces if not f.hide)
         self.faces = tuple(f for f in self.all_faces if self.sync or include_unselected or f.select)
         if not self.layer and create and self.faces:
-            self.layer = self.bm.loops.layers.uv.verify()
+            self.layer = self.bm.loops.layers.uv.new("UVMap")  # verify() would name it "Float2"
         self.nodes = {}
         self.node = {}
         self.edges = defaultdict(list)

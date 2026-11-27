@@ -292,6 +292,7 @@ def project(context, data, mode, action, maya_axis=None, *, viewport=False, whol
         faces = {m: m.chosen_faces(mode) for m in data}
     if not any(faces.values()):
         raise ValueError("Select faces to project")
+    touched = {m for m, picked in faces.items() if picked}
 
     if action in projection.MAYA_ACTIONS:
         maya_projection(s, faces, action, maya_axis)
@@ -316,6 +317,7 @@ def project(context, data, mode, action, maya_axis=None, *, viewport=False, whol
         camera = camera_projection(context) if action == 'CAMERA' else None
         for m, picked in faces.items():
             edit.projection(m, action, s, camera, faces=picked, maya_axis=maya_axis)
+    return touched
 
 
 def maya_projection(s, faces, action, maya_axis):
@@ -372,10 +374,11 @@ def run_mapping(context, action):
             raise ValueError("Show a mesh with a UV map in the UV Editor")
         mode = None if viewport else selection_mode(context)
         try:
-            project(context, data, mode, action, maya_axis, viewport=viewport, whole_objects=was_object)
+            touched = project(context, data, mode, action, maya_axis, viewport=viewport, whole_objects=was_object)
         except Exception:
             drop_new_uv_maps(data)
             raise
+        drop_new_uv_maps([m for m in data if m not in touched])  # meshes in Edit Mode with nothing selected
 
 
 def cut_sew(context, data, mode, action):
