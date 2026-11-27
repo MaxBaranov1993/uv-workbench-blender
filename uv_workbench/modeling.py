@@ -9,6 +9,7 @@ from bpy.props import EnumProperty
 from bpy_extras import view3d_utils
 from mathutils import Vector
 
+from . import icons
 from .interaction import segment_distance
 from .topology import window_region
 
@@ -385,6 +386,7 @@ class UVW_PT_mesh_workbench(bpy.types.Panel):
                 mesh_button(col, action)
         self.layout.prop(context.scene.uv_workbench, "marking_enabled")
         self.layout.prop(context.scene.uv_workbench, "shelf_enabled")
+        icons.draw_icon_set(self.layout)
         self.layout.prop(context.scene.uv_workbench, "keyboard_profile")
         self.layout.prop(context.scene.uv_workbench, "paint_select_radius")
 

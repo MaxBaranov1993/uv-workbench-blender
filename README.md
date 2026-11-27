@@ -278,7 +278,7 @@ Camera-Based и Normal-Based в пакетном режиме использую
 
 ## Иконки Maya (необязательно)
 
-Аддон поставляется со своим набором иконок (`uv_workbench/icons/workbench`, 129 штук): они нарисованы с нуля генератором `tools/make_workbench_icons.py` (PySide6, можно запускать через mayapy), обзорный лист — `tools/icon_sheet.png`. Если у вас есть лицензионная Maya, можно поставить её оригинальные иконки UV Toolkit: выгрузите их командой `resourceManager -saveAs` и положите PNG в `uv_workbench/icons/maya` установленного аддона — одноимённые файлы заменят иконки Workbench. Иконки Maya — графика Autodesk, поэтому в репозиторий они не входят.
+Аддон поставляется со своим набором иконок (`uv_workbench/icons/workbench`, 129 штук): они нарисованы с нуля генератором `tools/make_workbench_icons.py` (PySide6, можно запускать через mayapy), обзорный лист — `tools/icon_sheet.png`. Если у вас есть лицензионная Maya, можно поставить её оригинальные иконки UV Toolkit: выгрузите их командой `resourceManager -saveAs` и положите PNG в `uv_workbench/icons/maya` установленного аддона — затем выберите **Icon Set → Maya (local)** в настройках аддона (Edit → Preferences → Add-ons → UV Workbench) или в панели **Workbench Options**; недостающие файлы берутся из набора Workbench. Иконки Maya — графика Autodesk, поэтому в репозиторий они не входят.
 
 ## Тесты
 

@@ -29,7 +29,7 @@ from . import (command, icons, interaction, marking, maya_keys, modeling, naviga
 
 
 _CLASSES = (
-    settings.UVW_Preset, settings.UVW_Settings, command.UVW_OT_command, command.UVW_OT_mode,
+    icons.UVW_AddonPreferences, settings.UVW_Preset, settings.UVW_Settings, command.UVW_OT_command, command.UVW_OT_mode,
     command.UVW_OT_presets, interaction.UVW_OT_mouse_select, interaction.UVW_OT_tool, uv_sets.UVW_OT_uv_set,
     viewport_shells.UVW_OT_viewport_shell_select, interaction.UVW_OT_hold_point,
 ) + uv_qa.classes + ui.classes + modeling.classes + marking.classes + navigation.classes + maya_keys.classes + paint_select.classes + shelf.classes

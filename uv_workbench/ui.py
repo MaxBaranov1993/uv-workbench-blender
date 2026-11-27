@@ -438,6 +438,7 @@ class UVW_PT_options(UVW_PT_base, bpy.types.Panel):
         layout.prop(s, "marking_enabled")
         layout.prop(s, "shelf_enabled")
         layout.prop(s, "keyboard_profile")
+        icons.draw_icon_set(layout)
         layout.prop(s, "paint_select_radius")
         for label, fields in (
             ("Symmetry", ("sym_uv_axis", "sym_center", "sym_side", "sym_tolerance", "topo_axis")),

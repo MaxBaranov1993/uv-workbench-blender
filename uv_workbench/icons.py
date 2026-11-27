@@ -56,11 +56,51 @@ ALIGN = {0: "UVAlignLeft", 1: "UVAlignMiddleU", 2: "UVAlignRight", 3: "UVAlignBo
 SHELL_ARROWS = {0: "nudgeRight", 1: "nudgeLeft", 2: "nudgeUp", 3: "nudgeDown"}
 
 
+def icon_set():
+    addon = bpy.context.preferences.addons.get(__package__)
+    return getattr(getattr(addon, "preferences", None), "icon_set", 'WORKBENCH')
+
+
+def maya_available():
+    return FOLDER.is_dir() and any(FOLDER.glob("*.png"))
+
+
+def reload(_self=None, context=None):
+    unregister()
+    register()
+    for window in bpy.context.window_manager.windows:
+        for area in window.screen.areas:
+            area.tag_redraw()
+
+
+class UVW_AddonPreferences(bpy.types.AddonPreferences):
+    bl_idname = __package__
+
+    icon_set: bpy.props.EnumProperty(name="Icon Set", items=(
+        ('WORKBENCH', "Workbench", "The add-on's own icons", 0),
+        ('MAYA', "Maya (local)", "Maya UV Toolkit icons exported from your licensed Maya into icons/maya; "
+                                 "missing files fall back to Workbench icons", 1),
+    ), update=reload)
+
+    def draw(self, _context):
+        draw_icon_set(self.layout)
+
+
+def draw_icon_set(layout):
+    addon = bpy.context.preferences.addons.get(__package__)
+    if addon is None or addon.preferences is None:
+        return
+    layout.prop(addon.preferences, "icon_set")
+    if addon.preferences.icon_set == 'MAYA' and not maya_available():
+        layout.label(text="No Maya icons in icons/maya: using Workbench icons", icon='INFO')
+
+
 def register():
     global _SET
     _SET = bpy.utils.previews.new()
-    # Later folders win: local Maya artwork, when installed, replaces the Workbench drawing.
-    paths = {path.stem: path for folder in (WORKBENCH_FOLDER, FOLDER) if folder.is_dir()
+    # Later folders win: local Maya artwork, when chosen in the preferences, replaces the Workbench drawing.
+    folders = (WORKBENCH_FOLDER, FOLDER) if icon_set() == 'MAYA' else (WORKBENCH_FOLDER,)
+    paths = {path.stem: path for folder in folders if folder.is_dir()
              for path in sorted(folder.glob("*.png"))}
     if paths:
         for path in paths.values():
