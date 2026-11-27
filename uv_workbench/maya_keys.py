@@ -220,6 +220,25 @@ def select(context, action):
     return call('object.select_all', invoke=False, action=action)
 
 
+def pick_piece(context, how='SET'):
+    """The whole connected piece under the pointer (a combined mesh has several), ignoring seams, sharp
+    edges and UV borders. how: SET replaces the selection, ADD adds, REMOVE deselects the piece."""
+    if context.mode != 'EDIT_MESH':
+        raise ValueError("Enter Edit Mode")
+    if how == 'SET':
+        # No undo step of its own: the pick below pushes one step for the whole click.
+        bpy.ops.mesh.select_all('EXEC_DEFAULT', False, action='DESELECT')
+    return call('mesh.select_linked_pick', True, deselect=how == 'REMOVE', delimit=set())
+
+
+def double_click(context, extend=False):
+    """Maya double-click: faces → the whole piece under the pointer; edges and vertices → the loop."""
+    vertex, edge, face = context.tool_settings.mesh_select_mode
+    if face and not (vertex or edge):
+        return pick_piece(context, 'ADD' if extend else 'SET')
+    return call('mesh.loop_select', True, extend=False, deselect=False, toggle=extend)
+
+
 # Python-only edits that need their own undo step (operators called by the others push theirs).
 UNDOABLE = {'GROUP', 'SMOOTH_1', 'SMOOTH_2', 'SMOOTH_3', 'GROW_LOOP', 'SHRINK_LOOP'}
 
@@ -233,6 +252,9 @@ ACTIONS = {
     'SOFT': toggle_soft, 'GIZMO_UP': lambda c: gizmo_size(c, 10), 'GIZMO_DOWN': lambda c: gizmo_size(c, -10),
     'F8': toggle_component, 'SELECT_NONE': lambda c: select(c, 'DESELECT'),
     'SELECT_INVERT': lambda c: select(c, 'INVERT'), 'SELECT_ALL': lambda c: select(c, 'SELECT'),
+    'DOUBLE_CLICK': double_click, 'DOUBLE_CLICK_ADD': lambda c: double_click(c, True),
+    'PIECE_ADD': lambda c: pick_piece(c, 'ADD'), 'PIECE_REMOVE': lambda c: pick_piece(c, 'REMOVE'),
+    'PIECES': lambda c: call('mesh.select_linked', invoke=False, delimit=set()),
 }
 
 
@@ -450,10 +472,13 @@ def register_keymaps(config, items):
     bind(items, mesh, 'COMMA', op='mesh.select_less', shift=True)
     bind(items, mesh, 'PERIOD', action='GROW_LOOP', ctrl=True, shift=True)
     bind(items, mesh, 'COMMA', action='SHRINK_LOOP', ctrl=True, shift=True)
-    bind(items, mesh, 'LEFTMOUSE', 'DOUBLE_CLICK', op='mesh.loop_select',
-         props={'extend': False, 'deselect': False, 'toggle': False})
-    bind(items, mesh, 'LEFTMOUSE', 'DOUBLE_CLICK', op='mesh.loop_select',
-         props={'extend': False, 'deselect': False, 'toggle': True}, shift=True)
+    # Double-click: faces → whole piece of a combined mesh, edges/vertices → loop (Maya).
+    bind(items, mesh, 'LEFTMOUSE', 'DOUBLE_CLICK', action='DOUBLE_CLICK')
+    bind(items, mesh, 'LEFTMOUSE', 'DOUBLE_CLICK', action='DOUBLE_CLICK_ADD', shift=True)
+    # L / Shift+L: the piece under the pointer, without stopping at seams; Ctrl+L grows the selection to pieces.
+    bind(items, mesh, 'L', action='PIECE_ADD')
+    bind(items, mesh, 'L', action='PIECE_REMOVE', shift=True)
+    bind(items, mesh, 'L', action='PIECES', ctrl=True)
 
     # UV Editor: Maya UV Editor keys
     bind(items, uv, 'PERIOD', op='uv.select_more', shift=True)

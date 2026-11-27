@@ -4,7 +4,7 @@
 
 - **UV Toolkit** — боковая панель UV Editor с командами Maya: выделение, пиннинг, проекции, Cut/Sew, Unfold/Optimize, выравнивание, Stack/Orient, texel density и другие;
 - **marking menus** — радиальные меню на ПКМ, Shift+ПКМ и Ctrl+ПКМ с тем же содержимым и жестами, что в Maya;
-- **горячие клавиши Maya** — навигация Alt+мышь, F / Shift+F, изоляция, F8–F12, 1–7, привязки X/C/V, Z/Shift+Z и т. д. Клавиши Blender **G / R / S, E, A, L** оставлены как в Blender;
+- **горячие клавиши Maya** — навигация Alt+мышь, F / Shift+F, изоляция, F8–F12, 1–7, привязки X/C/V, Z/Shift+Z и т. д. Клавиши Blender **G / R / S, E, A** оставлены как в Blender, **L** выделяет весь связный кусок под курсором (не останавливаясь на швах);
 - **Anchor Point и Origin** — точная расстановка UV-шеллов относительно друг друга и выбранной точки.
 
 ![Marking menu в 3D: ПКМ по объекту и подменю UV Sets](docs/images/3d-rmb-cascade.png)
@@ -139,7 +139,7 @@ Shift-клик по кнопке открывает настройки кома�
 | **S** | Масштаб |
 | **E** | Экструд |
 | **A** | Выделить всё. Также Cmd+A и Ctrl+Shift+A |
-| **L** | Выделить связанное под курсором |
+| **L** | Выделить весь связный кусок под курсором (не останавливается на швах). Shift+L — снять выделение с куска, Ctrl+L — расширить выделение до целых кусков |
 | Shift+D | Дублировать и двигать |
 | Home | Показать всё |
 
@@ -183,7 +183,8 @@ Shift-клик по кнопке открывает настройки кома�
 | Клавиша | Действие |
 | --- | --- |
 | Shift + клик | Добавить в UV Editor, переключить в 3D |
-| **Двойной клик** по ребру | Выделить петлю. С Shift — переключить выделение петли |
+| **Двойной клик** по ребру или вершине | Выделить петлю. С Shift — переключить выделение петли |
+| **Двойной клик** по грани | Выделить весь кусок объединённого (Combine) меша под курсором. С Shift — добавить к выделению |
 | **Shift + .** ( > ) | Расширить выделение |
 | **Shift + ,** ( < ) | Сузить выделение |
 | **Ctrl+Shift + .** / **Ctrl+Shift + ,** | Расширить / сузить вдоль петли |
@@ -326,6 +327,7 @@ Blender --enable-event-simulate --python tests/gui_maya_keys.py -- OUTPUT_DIR
 Blender --factory-startup --enable-event-simulate --python tests/gui_hotkey_regressions.py
 Blender --factory-startup --enable-event-simulate --python tests/gui_compact_menu.py
 Blender --factory-startup --enable-event-simulate --python tests/gui_hold_uv_point.py
+Blender --factory-startup --enable-event-simulate --python tests/gui_pick_piece.py
 ```
 
 ## Ограничения

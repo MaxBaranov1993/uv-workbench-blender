@@ -1,4 +1,4 @@
-"""Maya hotkeys: registered, Blender's G/R/S/E/A/L untouched, every action works.
+"""Maya hotkeys: registered, Blender's G/R/S/E/A untouched, every action works.
 
 Run with: Blender --background --factory-startup --python-exit-code 1 --python tests/test_maya_hotkeys.py
 """
@@ -35,9 +35,9 @@ def run():
     for name in ("3D View", "Object Mode", "Mesh", "UV Editor"):
         for item in items_for(name):
             plain = not (item.ctrl or item.shift or item.alt or item.oskey)
-            if plain and item.type in {'G', 'R', 'S', 'E', 'A', 'L'} and item.value == 'PRESS':
+            if plain and item.type in {'G', 'R', 'S', 'E', 'A'} and item.value == 'PRESS':
                 failures.append(f"{name}: {item.type} is overridden by {item.idname}")
-    print("CHECKED kept keys G R S E A L", flush=True)
+    print("CHECKED kept keys G R S E A (L picks the whole piece)", flush=True)
 
     # 2. Expected Maya bindings exist.
     expected = {
@@ -46,7 +46,8 @@ def run():
                         "F12:PRESS", "NUMPAD_4:PRESS", "FIVE:PRESS", "ctrl+G:PRESS", "P:PRESS", "shift+P:PRESS",
                         "ctrl+H:PRESS", "alt+H:PRESS", "X:PRESS", "V:PRESS", "D:PRESS",
                         "B:PRESS", "ctrl+D:PRESS", "SPACE:PRESS", "shift+I:PRESS", "F:PRESS", "shift+F:PRESS"],
-        "Mesh": ["LEFTMOUSE:DOUBLE_CLICK", "shift+PERIOD:PRESS", "shift+COMMA:PRESS", "ctrl+E:PRESS",
+        "Mesh": ["LEFTMOUSE:DOUBLE_CLICK", "shift+LEFTMOUSE:DOUBLE_CLICK", "L:PRESS", "shift+L:PRESS", "ctrl+L:PRESS",
+                 "shift+PERIOD:PRESS", "shift+COMMA:PRESS", "ctrl+E:PRESS",
                  "DEL:PRESS", "ctrl+DEL:PRESS", "alt+LEFTMOUSE:PRESS"],
         "UV Editor": ["alt+MIDDLEMOUSE:PRESS", "alt+RIGHTMOUSE:PRESS", "ctrl+L:PRESS", "ctrl+shift+X:PRESS",
                       "HOME:PRESS", "Z:PRESS", "W:PRESS"],
