@@ -417,7 +417,7 @@ def object_tools(context):
         'E': tool("Append to Polygon Tool", 'builtin.poly_build'),
         'NE': edit_op("Fill Holes", 'mesh.fill_holes', select_all=True, sides=0),
         'N': model("Target Weld Tool", 'TARGET_WELD'),
-        'W': tool("Multi-Cut", 'builtin.knife'),
+        'W': model("Multi-Cut", 'MULTI_CUT'),
         'NW': act("Sculpt Tool", 'PAINT', 'SCULPT'),
         'SE': sub("Soften/Harden Edges", soften_harden(True)),
     }, [
@@ -454,7 +454,7 @@ def face_tools(context):
             'NE': Item("Reverse Propagate", then(c('mesh.select_linked'), c('mesh.flip_normals'))),
             'SE': op("Conform Normals", 'mesh.normals_make_consistent', inside=False),
             'E': op("Reverse Normals", 'mesh.flip_normals')})),
-        'W': tool("Multi-Cut", 'builtin.knife'),
+        'W': model("Multi-Cut", 'MULTI_CUT'),
         'NW': tool("Paint Select Faces", 'builtin.select_circle'),
     }, [
         model("Smart Extrude", 'SMART_EXTRUDE'), model("Smooth Faces", 'SMOOTH'),
@@ -488,7 +488,7 @@ def edge_tools(context):
             'N': op("Flip Triangle Edge", 'mesh.edge_rotate', use_ccw=False),
             'E': op("Spin Forward", 'mesh.edge_rotate', use_ccw=False),
             'W': op("Spin Backward", 'mesh.edge_rotate', use_ccw=True)})),
-        'W': tool("Multi-Cut", 'builtin.knife'),
+        'W': model("Multi-Cut", 'MULTI_CUT'),
         'NW': tool("Paint Select Edges", 'builtin.select_circle'),
     }, [
         op("Crease Tool", 'transform.edge_crease', invoke=True), extra("Duplicate Edges", 'DUPLICATE_EDGES'),
@@ -519,7 +519,7 @@ def vertex_tools(context):
             'N': op("Merge Vertices To Center", 'mesh.merge', type='CENTER'),
             'S': model("Target Weld Tool", 'TARGET_WELD')})),
         'NE': op("Average Vertices", 'mesh.vertices_smooth'),
-        'W': tool("Multi-Cut", 'builtin.knife'),
+        'W': model("Multi-Cut", 'MULTI_CUT'),
         'NW': tool("Paint Select Vertices", 'builtin.select_circle'),
     }, [
         op("Crease Tool", 'transform.vert_crease', invoke=True),

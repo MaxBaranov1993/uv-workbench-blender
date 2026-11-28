@@ -112,7 +112,7 @@
 | **Ctrl+Delete** | Растворить рёбра и подходящие вершины (с двумя оставшимися рёбрами) |
 | **Ctrl+E** | Экструд, как в Maya. **E** тоже экструд |
 | **Ctrl+B** | Фаска (Bevel) |
-| **Ctrl+Shift+X** | Multi-Cut (Knife), в Edit Mode |
+| **Ctrl+Shift+X** | Multi-Cut как в Maya (точки, Ctrl+клик — петля, Ctrl+колёсико — несколько петель), в Edit Mode |
 | **Ctrl+Shift+Q** | Quad Draw (Poly Build), в Edit Mode |
 | **Ctrl+A** | Свойства активного объекта в открытом Properties |
 | **Alt+V** | Воспроизвести анимацию |

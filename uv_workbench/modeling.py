@@ -29,7 +29,7 @@ TOOLS = {
     'SMART_EXTRUDE': ("Smart Extrude", "Extrude faces using Blender's manifold extrusion"),
     'DIVISIONS': ("Add Divisions", "Subdivide the selected mesh geometry"),
     'BRIDGE': ("Bridge", "Bridge selected edge loops or face regions"),
-    'MULTI_CUT': ("Multi-Cut", "Use the Knife tool to insert vertices and edges across faces"),
+    'MULTI_CUT': ("Multi-Cut", "Maya Multi-Cut: click points to cut, Ctrl-click for edge loops, Ctrl+wheel for several"),
     'TARGET_WELD': ("Target Weld", "Drag a vertex or edge to its weld target"),
     'CONNECT': ("Connect", "Connect selected vertices, subdivide selected edges, or place a loop cut"),
     'QUAD_DRAW': ("Quad Draw", "Activate Poly Build for drawing and extending quads"),
@@ -120,8 +120,11 @@ def model(context, action, operation='DIFFERENCE', interactive=False):
     if action == 'BOOLEAN':
         add_boolean(context, operation)
         return {'FINISHED'}
-    if action in {'MULTI_CUT', 'QUAD_DRAW'}:
-        return invoke_tool(context, 'builtin.knife' if action == 'MULTI_CUT' else 'builtin.poly_build')
+    if action == 'MULTI_CUT':
+        enter_edit(context)
+        return bpy.ops.uv_workbench.multi_cut('INVOKE_DEFAULT')
+    if action == 'QUAD_DRAW':
+        return invoke_tool(context, 'builtin.poly_build')
     if action == 'TARGET_WELD':
         enter_edit(context)
         return bpy.ops.uv_workbench.target_weld('INVOKE_DEFAULT')
@@ -389,6 +392,9 @@ class UVW_PT_mesh_workbench(bpy.types.Panel):
         icons.draw_icon_set(self.layout)
         self.layout.prop(context.scene.uv_workbench, "keyboard_profile")
         self.layout.prop(context.scene.uv_workbench, "paint_select_radius")
+        row = self.layout.row(align=True)
+        row.prop(context.scene.uv_workbench, "multicut_snap_step", text="Cut Snap %")
+        row.prop(context.scene.uv_workbench, "multicut_edge_flow", text="Edge Flow", toggle=True)
 
 
 classes = (UVW_OT_target_weld, UVW_OT_model, UVW_OT_polygon_tool, UVW_MT_boolean, UVW_PT_mesh_workbench)

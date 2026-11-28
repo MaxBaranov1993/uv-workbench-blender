@@ -462,7 +462,7 @@ def register_keymaps(config, items):
     bind(items, mesh, 'BACK_SPACE', action='DELETE')
     # Quad Draw / Multi-Cut exist only in Edit Mode
     bind(items, mesh, 'Q', op='wm.tool_set_by_id', props={'name': 'builtin.poly_build'}, ctrl=True, shift=True)
-    bind(items, mesh, 'X', op='wm.tool_set_by_id', props={'name': 'builtin.knife'}, ctrl=True, shift=True)
+    bind(items, mesh, 'X', op='uv_workbench.multi_cut', ctrl=True, shift=True)
     bind(items, mesh, 'H', op='mesh.hide', props={'unselected': False}, ctrl=True)
     bind(items, mesh, 'H', op='mesh.hide', props={'unselected': True}, alt=True)
     bind(items, mesh, 'H', op='mesh.reveal', props={'select': False}, shift=True)

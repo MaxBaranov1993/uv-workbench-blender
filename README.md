@@ -55,6 +55,25 @@
 - клик без движения оставляет меню открытым; Esc закрывает;
 - каждый пункт — один шаг отмены (Z / Ctrl+Z).
 
+### Multi-Cut как в Maya
+
+**Multi-Cut** (Shift+ПКМ → W, кнопка в Mesh Workbench или Ctrl+Shift+X) работает как одноимённый инструмент Maya 2026:
+
+| Действие | Что делает |
+| --- | --- |
+| ЛКМ по вершине, ребру или грани | Поставить точку разреза; клик по первой точке замыкает разрез |
+| Shift+ЛКМ | Точка на ребре с шагом **Cut Snap %** (по умолчанию 25 %, середина ребра попадает в шаг) |
+| Ctrl+ЛКМ | Вставить петлю рёбер там, где курсор на ребре |
+| Ctrl+Shift+ЛКМ | Петля с шагом Cut Snap % |
+| Ctrl+СКМ | Петля ровно по центру |
+| Ctrl+колёсико (или Ctrl+Numpad +/−) | Число петель: несколько петель встают равномерно |
+| Протяжка ЛКМ мимо меша | Slice — разрез плоскостью вдоль протянутой линии (по выделенным граням, без выделения — по всему мешу) |
+| СКМ с протяжкой | Подвинуть последнюю точку |
+| Backspace / Delete | Убрать последнюю точку |
+| Enter / Space | Выполнить разрез; ПКМ — выполнить и выйти; Esc — сбросить точки, повторно — выйти |
+
+Разрез между точками идёт по поверхности через все грани на пути, как в Maya. Петли идут по кольцу четырёхугольников и останавливаются на треугольниках, n-гонах и границах; UV, атрибуты, материалы и shape keys интерполируются. Переключатель **Edge Flow** в Mesh Workbench ставит новые петли на кривизну поверхности. Каждое действие — отдельный шаг отмены, навигация Alt+мышь работает, пока инструмент активен.
+
 Команды Maya, для которых в Blender нет готового оператора, написаны в аддоне (`uv_workbench/mesh_extras.py`) и работают без Maya:
 
 - **Edit Edge Flow** ставит выделенные петли на гладкую кривую между соседними петлями;
@@ -233,7 +252,7 @@ Shift-клик по кнопке открывает настройки кома�
 | **Ctrl+Delete** | Растворить рёбра и подходящие вершины (с двумя оставшимися рёбрами) |
 | **Ctrl+E** | Экструд, как в Maya. **E** тоже экструд |
 | **Ctrl+B** | Фаска (Bevel) |
-| **Ctrl+Shift+X** | Multi-Cut (Knife), в Edit Mode |
+| **Ctrl+Shift+X** | Multi-Cut как в Maya (точки, Ctrl+клик — петля, Ctrl+колёсико — несколько петель), в Edit Mode |
 | **Ctrl+Shift+Q** | Quad Draw (Poly Build), в Edit Mode |
 | **Ctrl+A** | Свойства активного объекта в открытом Properties |
 | **Alt+V** | Воспроизвести анимацию |
@@ -309,6 +328,8 @@ Blender --background --factory-startup --python-exit-code 1 --python tests/test_
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_uv_qa.py
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_mapping.py
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_maya_extras.py
+Blender --background --factory-startup --python-exit-code 1 --python tests/test_cut_loops.py
+Blender --background --factory-startup --python-exit-code 1 --python tests/test_cut_path.py
 # Compares the projections with Autodesk Maya when it is installed; without Maya only checks Blender's results.
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_projection_parity.py
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_all_actions.py
@@ -328,6 +349,7 @@ Blender --factory-startup --enable-event-simulate --python tests/gui_hotkey_regr
 Blender --factory-startup --enable-event-simulate --python tests/gui_compact_menu.py
 Blender --factory-startup --enable-event-simulate --python tests/gui_hold_uv_point.py
 Blender --factory-startup --enable-event-simulate --python tests/gui_pick_piece.py
+Blender --factory-startup --enable-event-simulate --python tests/gui_multi_cut.py
 ```
 
 ## Ограничения

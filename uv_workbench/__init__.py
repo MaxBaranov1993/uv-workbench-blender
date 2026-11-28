@@ -3,7 +3,7 @@
 bl_info = {
     "name": "UV Workbench",
     "author": "UV Workbench contributors",
-    "version": (1, 9, 2),
+    "version": (1, 10, 0),
     "blender": (5, 2, 0),
     "location": "3D View and UV Editor > Tool Header / Right Mouse / Sidebar",
     "description": "UV editing, modeling tools, and context-sensitive marking menus",
@@ -19,12 +19,12 @@ from bpy.props import BoolProperty, PointerProperty
 # F3 → Reload Scripts re-imports only this file; reload the submodules too (dependencies first),
 # otherwise the old panel and menu code keeps running until Blender restarts.
 for _name in ("settings", "topology", "edit", "projection", "command", "interaction", "icons", "uv_qa", "ui", "uv_sets", "modeling",
-              "viewport_shells", "mesh_extras", "mm_engine", "marking", "mm_menus", "navigation", "sidebar", "maya_keys", "paint_select", "shelf"):
+              "viewport_shells", "mesh_extras", "cut_loops", "cut_path", "multicut", "mm_engine", "marking", "mm_menus", "navigation", "sidebar", "maya_keys", "paint_select", "shelf"):
     _module = sys.modules.get(f"{__name__}.{_name}")
     if _module is not None:
         importlib.reload(_module)
 
-from . import (command, icons, interaction, marking, maya_keys, mesh_extras, modeling, navigation, paint_select, settings, shelf, sidebar,
+from . import (command, icons, interaction, marking, maya_keys, mesh_extras, modeling, multicut, navigation, paint_select, settings, shelf, sidebar,
                ui, uv_sets, uv_qa, viewport_shells)
 
 
@@ -32,7 +32,7 @@ _CLASSES = (
     icons.UVW_AddonPreferences, settings.UVW_Preset, settings.UVW_Settings, command.UVW_OT_command, command.UVW_OT_mode,
     command.UVW_OT_presets, interaction.UVW_OT_mouse_select, interaction.UVW_OT_tool, uv_sets.UVW_OT_uv_set,
     viewport_shells.UVW_OT_viewport_shell_select, interaction.UVW_OT_hold_point,
-) + mesh_extras.classes + uv_qa.classes + ui.classes + modeling.classes + marking.classes + navigation.classes + maya_keys.classes + paint_select.classes + shelf.classes
+) + mesh_extras.classes + multicut.classes + uv_qa.classes + ui.classes + modeling.classes + marking.classes + navigation.classes + maya_keys.classes + paint_select.classes + shelf.classes
 _KEYMAPS = []
 
 

@@ -197,6 +197,10 @@ class UVW_Settings(bpy.types.PropertyGroup):
         ('PIXEL', 'Pixel Distance'), ('U', 'U Distance'), ('V', 'V Distance'), ('ANGLE', 'Angle Between')))
     measurement: FloatProperty(name="Measurement", precision=5)
     brush_radius: IntProperty(name="Brush Radius (px)", default=38, min=2, max=400)
+    multicut_snap_step: IntProperty(name="Multi-Cut Snap Step %", default=25, min=1, max=50,
+                                    description="Shift snaps cut points and edge loops to this step along the edge")
+    multicut_edge_flow: BoolProperty(name="Multi-Cut Edge Flow", default=False,
+                                     description="Inserted edge loops follow the surrounding curvature")
     paint_select_radius: IntProperty(name="Tab Paint Radius (px)", default=12, min=2, max=200,
                                      description="Brush size of Maya drag selection (hold Tab and drag)")
     brush_strength: FloatProperty(name="Brush Strength", default=.45, min=.01, max=1, subtype='FACTOR')
