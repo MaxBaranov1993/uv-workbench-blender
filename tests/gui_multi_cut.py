@@ -220,6 +220,38 @@ def steps():
     restored = [len(bmesh.from_edit_mesh(o.data).faces) for o in bpy.context.objects_in_mode_unique_data]
     assert restored == [1, 1], restored
     print("PASS slicing two objects is one undo step", flush=True)
+    # 12. A cube: Ctrl, Cmd and macOS's Control-click-as-right-click all run the loop around all four faces.
+    yield lambda: ev('ESC', 'PRESS', Vector((0, 0, 0)))
+    yield lambda: ev('ESC', 'RELEASE', Vector((0, 0, 0)))
+
+    def cube():
+        view = S['view']
+        with bpy.context.temp_override(area=view, region=topology.window_region(view)):
+            bpy.ops.object.mode_set(mode='OBJECT')
+            for obj in list(bpy.data.objects):
+                bpy.data.objects.remove(obj)
+            bpy.ops.mesh.primitive_cube_add()
+            S['obj'] = bpy.context.object
+            bpy.ops.object.mode_set(mode='EDIT')
+            bpy.ops.mesh.select_all(action='SELECT')
+            rv = view.spaces.active.region_3d
+            from mathutils import Euler
+            rv.view_perspective = 'PERSP'
+            rv.view_rotation = Euler((1.1, 0, .8)).to_quaternion()
+            rv.view_distance, rv.view_location = 8, (0, 0, 0)
+    yield cube
+    yield lambda: None
+    yield start_tool
+    expected = [(12, 20, 10), (16, 28, 14), (20, 36, 18)]
+    for mods, button, want in (({'ctrl': True}, 'LEFTMOUSE', expected[0]), ({'oskey': True}, 'LEFTMOUSE', expected[1]),
+                               ({'ctrl': True}, 'RIGHTMOUSE', expected[2])):
+        spot = Vector((1, -.6 + .4 * expected.index(want), 1))  # along the +X / top edge
+        yield lambda m=mods, p=spot: ev('MOUSEMOVE', 'NOTHING', p, **m)
+        yield lambda m=mods, p=spot, b=button: ev(b, 'PRESS', p, **m)
+        yield lambda m=mods, p=spot, b=button: ev(b, 'RELEASE', p, **m)
+        yield lambda: None
+        assert counts() == want, (mods, button, counts(), want)
+    print("PASS on a cube Ctrl, Cmd and Control-click as right click insert a loop around all four faces", flush=True)
     print("RESULT multi-cut passed", flush=True)
     os._exit(0)
 

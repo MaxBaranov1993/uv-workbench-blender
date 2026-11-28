@@ -3,7 +3,7 @@
 Controls (Maya 2026 Multi-Cut, modelingToolkit):
   LMB                 drop a point on a vertex, an edge or inside a face; click the first point to close
   Shift + LMB         snap the point on an edge to Snap Step % (the midpoint at the default 25 / 50 %)
-  Ctrl + LMB          insert an edge loop at the pointer along the hovered edge
+  Ctrl + LMB          insert an edge loop at the pointer along the hovered edge (Cmd works as Ctrl too)
   Ctrl + Shift + LMB  insert the loop snapped to Snap Step %
   Ctrl + MMB          insert a centered edge loop
   Ctrl + Wheel        number of edge loops (several loops are spaced evenly)
@@ -139,7 +139,8 @@ class UVW_OT_multi_cut(bpy.types.Operator):
         self.loop_count = 1
         self.hit = None
         self.mouse = Vector((event.mouse_x - self.region.x, event.mouse_y - self.region.y))
-        self.ctrl, self.shift = event.ctrl, event.shift
+        # Ctrl as in Maya; Cmd too, since on a Mac it is the key the hand goes to.
+        self.ctrl, self.shift = bool(event.ctrl or event.oskey), event.shift
         self.slice_start = None
         self.tweaking = False
         self._handle = self._text = None
@@ -449,7 +450,8 @@ class UVW_OT_multi_cut(bpy.types.Operator):
                     target.dirty = True
             return {'PASS_THROUGH'}
         self.mouse = Vector((event.mouse_x - self.region.x, event.mouse_y - self.region.y))
-        self.ctrl, self.shift = event.ctrl, event.shift
+        # Ctrl as in Maya; Cmd too, since on a Mac it is the key the hand goes to.
+        self.ctrl, self.shift = bool(event.ctrl or event.oskey), event.shift
         if kind in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE', 'LEFT_CTRL', 'RIGHT_CTRL', 'LEFT_SHIFT', 'RIGHT_SHIFT',
                     'OSKEY'}:
             self.update_hover(context)
@@ -459,7 +461,7 @@ class UVW_OT_multi_cut(bpy.types.Operator):
             return {'RUNNING_MODAL'} if busy else {'PASS_THROUGH'}
         if event.alt:
             return {'PASS_THROUGH'}  # Maya navigation (Alt + mouse)
-        if kind in {'WHEELUPMOUSE', 'WHEELDOWNMOUSE', 'NUMPAD_PLUS', 'NUMPAD_MINUS'} and event.ctrl:
+        if kind in {'WHEELUPMOUSE', 'WHEELDOWNMOUSE', 'NUMPAD_PLUS', 'NUMPAD_MINUS'} and self.ctrl:
             if value in {'PRESS', 'NOTHING'}:
                 more = kind in {'WHEELUPMOUSE', 'NUMPAD_PLUS'}
                 self.loop_count = min(max(self.loop_count + (1 if more else -1), 1), MAX_LOOPS)
@@ -469,7 +471,7 @@ class UVW_OT_multi_cut(bpy.types.Operator):
         if kind == 'LEFTMOUSE':
             if value == 'PRESS':
                 self.update_hover(context)
-                if event.ctrl:
+                if self.ctrl:
                     self.insert_loops(context)
                 elif self.hit is None:
                     self.slice_start = self.mouse.copy()
@@ -483,7 +485,7 @@ class UVW_OT_multi_cut(bpy.types.Operator):
             self.redraw()
             return {'RUNNING_MODAL'}
         if kind == 'MIDDLEMOUSE':
-            if value == 'PRESS' and event.ctrl:
+            if value == 'PRESS' and self.ctrl:
                 self.update_hover(context)
                 self.insert_loops(context, centered=True)
                 self.redraw()
@@ -502,6 +504,12 @@ class UVW_OT_multi_cut(bpy.types.Operator):
             return {'RUNNING_MODAL'}
         if kind in {'RET', 'NUMPAD_ENTER', 'SPACE'} and value == 'PRESS':
             self.commit_path(context)
+            self.redraw()
+            return {'RUNNING_MODAL'}
+        if kind == 'RIGHTMOUSE' and value == 'PRESS' and self.ctrl:
+            # macOS can turn Control-click into a right click: it still means "insert edge loop".
+            self.update_hover(context)
+            self.insert_loops(context)
             self.redraw()
             return {'RUNNING_MODAL'}
         if kind == 'RIGHTMOUSE' and value == 'PRESS':
@@ -584,11 +592,14 @@ class UVW_OT_multi_cut(bpy.types.Operator):
             gpu.state.blend_set('ALPHA')
             self.lines([tuple(self.slice_start), tuple(self.mouse)], COLORS['slice'], 2.0)
             gpu.state.blend_set('NONE')
-        if self.ctrl and self.loop_count > 1:
-            blf.size(0, 14 * scale)
+        blf.size(0, 13 * scale)
+        blf.position(0, self.mouse.x + 16 * scale, self.mouse.y + 14 * scale, 0)
+        if self.ctrl:
             blf.color(0, 1, .85, .15, 1)
-            blf.position(0, self.mouse.x + 14 * scale, self.mouse.y + 14 * scale, 0)
-            blf.draw(0, f"{self.loop_count} loops")
+            blf.draw(0, f"{self.loop_count} loop{'s' if self.loop_count > 1 else ''}  ·  wheel: more")
+        elif not self.points:
+            blf.color(0, .8, .8, .8, .9)
+            blf.draw(0, "Ctrl: edge loop")
 
 
 classes = (UVW_OT_multi_cut,)
