@@ -731,6 +731,12 @@ def shelf(g, kind, label=None):
     elif kind == "invert":
         diamond(g, 10, 8.5, 6.5, 5.5, AMBER, PAPER, 1.4)
         diamond(g, 23, 8.5, 6.5, 5.5, DEEP, BLUE, 1.6)
+    elif kind == "same_geometry":
+        for x in (2, 20):
+            g.poly([(x, 10), (x + 7, 7), (x + 10, 10), (x + 10, 22), (x, 25)], FILL, AMBER, 1.9)
+            g.line([(x, 17), (x + 10, 14)], BLUE, 1.6)
+        for y in (14, 19):
+            g.line([(14, y), (18, y)], PAPER, 2)
     elif kind == "reset":
         g.curve((24, 13), [(27, 3, 17, 3), (12, 3, 9, 8)], BLUE, 2.5)
         g.poly([(6, 4), (6, 12), (14, 10)], AMBER, None)
@@ -839,7 +845,7 @@ GROUPS = [
     ]),
     ("Modeling shelf", [
         ("shelf_"+kind, shelf, kind, label) for kind, label in (
-            ("history", "Hist"), ("non_deform", "NH"), ("invert", "Inve"), ("reset", "RT"),
+            ("history", "Hist"), ("non_deform", "NH"), ("invert", "Inve"), ("same_geometry", None), ("reset", "RT"),
             ("freeze", "FT"), ("bake_pivot", "BP"), ("center", None), ("face_normals", None),
             ("contiguous", None), ("perimeter", None))
     ]),

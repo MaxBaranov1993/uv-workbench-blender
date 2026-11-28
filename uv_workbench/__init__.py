@@ -3,7 +3,7 @@
 bl_info = {
     "name": "UV Workbench",
     "author": "UV Workbench contributors",
-    "version": (1, 10, 1),
+    "version": (1, 11, 0),
     "blender": (5, 2, 0),
     "location": "3D View and UV Editor > Tool Header / Right Mouse / Sidebar",
     "description": "UV editing, modeling tools, and context-sensitive marking menus",
@@ -19,7 +19,7 @@ from bpy.props import BoolProperty, PointerProperty
 # F3 → Reload Scripts re-imports only this file; reload the submodules too (dependencies first),
 # otherwise the old panel and menu code keeps running until Blender restarts.
 for _name in ("settings", "topology", "edit", "projection", "command", "interaction", "icons", "uv_qa", "ui", "uv_sets", "modeling",
-              "viewport_shells", "mesh_extras", "cut_loops", "cut_path", "multicut", "mm_engine", "marking", "mm_menus", "navigation", "sidebar", "maya_keys", "paint_select", "shelf"):
+              "viewport_shells", "mesh_extras", "cut_loops", "cut_path", "multicut", "mm_engine", "marking", "mm_menus", "navigation", "sidebar", "maya_keys", "paint_select", "same_geometry", "shelf"):
     _module = sys.modules.get(f"{__name__}.{_name}")
     if _module is not None:
         importlib.reload(_module)

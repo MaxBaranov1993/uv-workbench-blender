@@ -10,7 +10,7 @@ import bpy
 from bpy.props import EnumProperty
 from mathutils import Matrix
 
-from . import command, icons, mm_menus
+from . import command, icons, mm_menus, same_geometry
 from .topology import window_region
 
 
@@ -18,6 +18,8 @@ BUTTONS = (
     ('HISTORY', "Delete History", "Bake all modifiers on the selected editable meshes, including viewport-hidden modifiers", 'MODIFIER'),
     ('NON_DEFORM', "Non-Deformer History", "Bake modeling modifiers up to the first deformer", 'MOD_MESHDEFORM'),
     ('INVERT', "Invert Selection", "Invert the current object, mesh or UV selection", 'SELECT_SUBTRACT'),
+    ('SAME_GEOMETRY', "Select Same Geometry",
+     "Select visible meshes or connected pieces matching the active sample's base shape, size and topology", 'DUPLICATE'),
     ('RESET', "Reset Transformations", "Reset location, rotation and scale of selected objects", 'LOOP_BACK'),
     ('FREEZE', "Freeze Transformations", "Apply location, rotation and scale to selected objects", 'TRANSFORM_ORIGINS'),
     ('CENTER', "Center Pivot", "Move the origin to the center of the selected object's bounding box", 'PIVOT_BOUNDBOX'),
@@ -361,6 +363,12 @@ def operate(context, action):
         raise ValueError("This shelf action requires Object Mode or mesh Edit Mode")
     if action == 'INVERT':
         return invert(context)
+    if action == 'SAME_GEOMETRY':
+        if context.area.type != 'VIEW_3D':
+            raise ValueError("Use Select Same Geometry in the 3D View")
+        if context.mode == 'EDIT_MESH':
+            return same_geometry.select_pieces(context)
+        return same_geometry.select_objects(context)
     if action in {'CONTIGUOUS', 'PERIMETER'}:
         if context.mode != 'EDIT_MESH':
             raise ValueError("Select components in Edit Mode")

@@ -37,7 +37,7 @@ ctx = bpy.context
 view = next(a for a in ctx.screen.areas if a.type == 'VIEW_3D')
 icons = bpy.types.UILayout.bl_rna.functions['operator'].parameters['icon'].enum_items.keys()
 assert all(icon in icons for _, _, _, icon in shelf.BUTTONS)
-assert len(shelf.BUTTONS) == 10 and ctx.scene.uv_workbench.shelf_enabled
+assert any(action == 'SAME_GEOMETRY' for action, *_ in shelf.BUTTONS) and ctx.scene.uv_workbench.shelf_enabled
 
 with ctx.temp_override(area=view, region=topology.window_region(view)):
     obj = ctx.active_object
