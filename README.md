@@ -242,7 +242,8 @@ Shift-клик по кнопке открывает настройки кома�
 | **V** | Привязка к вершинам (точкам) |
 
 В UV Editor X и V включают привязку самого UV Editor (к сетке и к UV-точкам), настройки 3D-вида не трогаются. После отпускания всё возвращается как было.
-| **D** (3D View) | Редактировать origin объекта |
+| **D** (3D View, Object Mode) | Удерживать — редактировать origin объекта |
+| **D** (3D View, Edit Mode) | Удерживать + ЛКМ — поставить точку опоры (прилипает к вершине), короткое нажатие — опора снова по выделению |
 | **D** (UV Editor) | Удерживать и тянуть ЛКМ. По умолчанию Anchor Point, можно выбрать Origin в Transform → Hold D Edits |
 
 ### Правка
@@ -340,6 +341,7 @@ Blender --background --factory-startup --python-exit-code 1 --python tests/test_
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_merge_shells.py
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_merge_shells_impl.py
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_merge_shells_real.py
+Blender --background --factory-startup --python-exit-code 1 --python tests/test_uv_from_viewport.py
 # Compares the projections with Autodesk Maya when it is installed; without Maya only checks Blender's results.
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_projection_parity.py
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_all_actions.py
@@ -359,6 +361,7 @@ Blender --factory-startup --enable-event-simulate --python tests/gui_hotkey_regr
 Blender --factory-startup --enable-event-simulate --python tests/gui_compact_menu.py
 Blender --factory-startup --enable-event-simulate --python tests/gui_hold_uv_point.py
 Blender --factory-startup --enable-event-simulate --python tests/gui_pick_piece.py
+Blender --factory-startup --enable-event-simulate --python tests/gui_pivot_and_modes.py
 Blender --factory-startup --enable-event-simulate --python tests/gui_multi_cut.py
 ```
 

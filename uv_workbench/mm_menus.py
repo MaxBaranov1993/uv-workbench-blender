@@ -31,13 +31,26 @@ def act(label, action, mode='', name='', **kw):
 
 
 def in_uv_editor(fn):
-    """Run UV commands in the UV Editor when one is open, so they see the same UVs as the toolkit."""
+    """Run UV commands in the UV Editor when one is open, so they see the same UVs as the toolkit.
+
+    From the 3D View the command must act on what is selected in the 3D View (Maya: the UV marking menu in the
+    viewport works on the viewport selection), not on the UV Editor's own UV selection: UV Sync Selection is on
+    for the duration of the command, so components and shells come from the mesh selection."""
     def run(context):
-        area = uv_area(context)
-        if area is None or area == context.area:
-            return fn(context)
-        with context.temp_override(area=area, region=window_region(area)):
-            return fn(bpy.context)
+        tools = context.tool_settings
+        from_viewport = context.area is not None and context.area.type == 'VIEW_3D' and context.mode == 'EDIT_MESH'
+        synced = tools.use_uv_select_sync
+        if from_viewport and not synced:
+            tools.use_uv_select_sync = True
+        try:
+            area = uv_area(context)
+            if area is None or area == context.area:
+                return fn(context)
+            with context.temp_override(area=area, region=window_region(area)):
+                return fn(bpy.context)
+        finally:
+            if from_viewport and not synced:
+                tools.use_uv_select_sync = False
     return run
 
 
@@ -500,6 +513,9 @@ def edge_tools(context):
         op("Fill Hole", 'mesh.fill_holes', sides=0), DIVIDER,
         model("Connect Components", 'CONNECT'), op("Detach Components", 'mesh.edge_split', type='EDGE'),
         op("Transform Component", 'transform.translate', invoke=True), tool("Connect Tool", 'builtin.loop_cut'), DIVIDER,
+        # UV cut and sew on the edges selected in the viewport (Maya: Cut UVs / Sew UVs on edge components).
+        uv("Cut UVs", 'CUT'), uv("Sew UVs", 'SEW'), uv("Move and Sew UVs", 'STITCH'),
+        uv_tool("3D Cut and Sew UV Tool", 'CUT'), DIVIDER,
         sub("Mapping", mapping_3d),
         sub("Polygon Display", polygon_display('EDGE')),
     ])

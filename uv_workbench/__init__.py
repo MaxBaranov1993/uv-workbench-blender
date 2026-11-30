@@ -3,7 +3,7 @@
 bl_info = {
     "name": "UV Workbench",
     "author": "UV Workbench contributors",
-    "version": (1, 12, 2),
+    "version": (1, 12, 3),
     "blender": (5, 2, 0),
     "location": "3D View and UV Editor > Tool Header / Right Mouse / Sidebar",
     "description": "UV editing, modeling tools, and context-sensitive marking menus",
@@ -19,12 +19,12 @@ from bpy.props import BoolProperty, PointerProperty
 # F3 → Reload Scripts re-imports only this file; reload the submodules too (dependencies first),
 # otherwise the old panel and menu code keeps running until Blender restarts.
 for _name in ("settings", "topology", "edit", "projection", "command", "interaction", "icons", "uv_qa", "ui", "uv_sets", "modeling",
-              "viewport_shells", "mesh_extras", "cut_loops", "cut_path", "multicut", "mm_engine", "marking", "mm_menus", "navigation", "sidebar", "maya_keys", "paint_select", "same_geometry", "merge_shells", "shelf"):
+              "viewport_shells", "mesh_extras", "cut_loops", "cut_path", "multicut", "mm_engine", "marking", "mm_menus", "navigation", "sidebar", "maya_keys", "paint_select", "same_geometry", "merge_shells", "select_guard", "shelf"):
     _module = sys.modules.get(f"{__name__}.{_name}")
     if _module is not None:
         importlib.reload(_module)
 
-from . import (command, icons, interaction, marking, maya_keys, mesh_extras, modeling, multicut, navigation, paint_select, settings, shelf, sidebar,
+from . import (command, icons, interaction, marking, maya_keys, mesh_extras, modeling, multicut, select_guard, navigation, paint_select, settings, shelf, sidebar,
                ui, uv_sets, uv_qa, viewport_shells)
 
 
@@ -107,11 +107,13 @@ def register():
     register_keymaps()
     sidebar.register()
     shelf.register()
+    select_guard.register()
 
 
 def unregister():
     interaction.end_point_edits()
     maya_keys.restore_holds()
+    select_guard.unregister()
     shelf.unregister()
     sidebar.unregister()
     modeling.unregister_icons()
