@@ -269,7 +269,9 @@ def paint():
     for keymap in ('Mesh', 'Object Mode', 'UV Editor'):
         items = [i for i in keymaps[keymap].keymap_items if i.idname == 'uv_workbench.paint_select']
         assert all(i.type == 'TAB' and not (i.any or i.alt or i.oskey) for i in items)
-        assert {(bool(i.shift), bool(i.ctrl)) for i in items} == {(False, False), (True, False), (False, True)}
+        assert {(bool(i.shift), bool(i.ctrl)) for i in items} == {
+            (False, False), (True, False), (False, True), (True, True)}
+
     def tap(binding=None):
         release = SimpleNamespace(type='TAB', value='RELEASE')
         modal = SimpleNamespace(stroke=None, key='TAB', started=monotonic(), stroked=False, area=view,
@@ -280,12 +282,11 @@ def paint():
     # user binding and verify the tap dispatches the matching operator and properties.
     user_map = ctx.window_manager.keyconfigs.user.keymaps['3D View']
     tools = ctx.tool_settings
-    for modifier, prop in [('shift', 'use_snap'), ('ctrl', 'use_snap_uv')]:
-        item = user_map.keymap_items.new('wm.context_toggle', 'TAB', 'PRESS', head=True, **{modifier: True})
+    for shift, ctrl, prop in ((True, False, 'use_snap'), (False, True, 'use_snap_uv'), (True, True, 'use_snap')):
+        item = user_map.keymap_items.new('wm.context_toggle', 'TAB', 'PRESS', head=True, shift=shift, ctrl=ctrl)
         item.properties.data_path = 'tool_settings.' + prop
         try:
-            event = SimpleNamespace(shift=modifier == 'shift', ctrl=modifier == 'ctrl',
-                                    alt=False, oskey=False, hyper=False)
+            event = SimpleNamespace(shift=shift, ctrl=ctrl, alt=False, oskey=False, hyper=False)
             binding = paint_select.modified_tab_binding(ctx, event)
             assert binding and binding[1] == {'data_path': 'tool_settings.' + prop}
             before = getattr(tools, prop)
