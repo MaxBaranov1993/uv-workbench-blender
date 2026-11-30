@@ -1,7 +1,8 @@
 """Merge Shells: turn overlapping / touching pieces of a mesh into one clean, welded shell.
 
-The pieces of the mesh (connected parts, e.g. the boxes of a window frame or wall segments) are classified as
-closed (watertight, outward facing) or open. The closed pieces that overlap or touch are combined with a Boolean
+Shells are separated at non-manifold joints and classified by their winding and enclosed volume. Inconsistent
+winding is repaired on the working copy. Overlapping open volumes with one planar hole can be temporarily
+capped and unioned, with only authored exterior surfaces kept. The closed pieces that overlap or touch are combined with a Boolean
 union (Manifold solver, Exact solver as fallback), which deletes every face or part of a face inside another
 piece and the faces where two pieces touch back to back, and cuts the remaining faces along the intersection
 lines. Open pieces near closed ones are cut by them (Exact solver) and keep only what lies outside; the closed
@@ -12,20 +13,20 @@ that (duplicates, back-to-back contact faces) are removed and all coincident ver
 Face data (material, smooth, custom face attributes) is copied back from the face each output face came from;
 edge data (seams, sharp edges, creases, ...) from the original edge an output edge lies on, so new cut edges stay
 clean; point data from the original vertex or interpolated in the original face; UVs and other corner data are
-interpolated by the Boolean solver.
+interpolated by the Boolean solver. String corner values come from the nearest corner of the source face.
 """
 
 from collections import defaultdict
+from uuid import uuid4
 
 import bmesh
 import bpy
 from mathutils import Vector
-from mathutils.geometry import intersect_point_line
+from mathutils.geometry import delaunay_2d_cdt, intersect_point_line
 from mathutils.interpolate import poly_3d_calc
 from mathutils.kdtree import KDTree
 import numpy as np
 
-TAG = "_uvw_merge_src"          # face attribute: index + 1 of the input face an output face comes from
 OPEN, CLOSED = 0, 1
 DISSOLVE_ANGLE = 0.0175         # ~1 degree: "coplanar" for the optional limited dissolve
 
@@ -71,6 +72,9 @@ def merge_shells(context, objects=None, *, distance=1e-4, dissolve=False):
             obj.update_from_editmode()
     target = active if active in objects else objects[0]
     others = [o for o in objects if o is not target]
+    if others:
+        validate_attribute_types([target, *others])
+    edit_states = {obj: edit_selection(obj) for obj in in_mode if obj not in others}
     materials = [slot.material for slot in target.material_slots]
     group_names = list(dict.fromkeys(group.name for obj in (target, *others) for group in obj.vertex_groups))
     groups = {name: index for index, name in enumerate(group_names)}
@@ -89,10 +93,16 @@ def merge_shells(context, objects=None, *, distance=1e-4, dissolve=False):
         else:
             source = target.data
         try:
-            result, stats = compute(source, distance, dissolve)
+            tag_name = "_uvw_merge_src_" + uuid4().hex
+            result, stats = compute(source, distance, dissolve, tag_name)
         except NothingToDo as error:
             raise ValueError(str(error)) from None
         scratch.append(result)
+        provenance = result.attributes.get(tag_name)
+        if target in edit_states:
+            edit_states[target] = remap_edit_faces(result, provenance, *edit_states[target])
+        if provenance is not None:
+            result.attributes.remove(provenance)
         output.from_mesh(result)
         # No temporary data should be included in the undo snapshot.
         for mesh in scratch:
@@ -102,12 +112,10 @@ def merge_shells(context, objects=None, *, distance=1e-4, dissolve=False):
         removed = {o.name for o in others}
         survivors = [o for o in in_mode if o.name not in removed]
         if editing:
-            # Blender's mesh and object undo stacks both need a snapshot around the mode change.
-            bpy.ops.ed.undo_push(message="Before Merge Shells")
             if 'FINISHED' not in bpy.ops.object.mode_set(mode='OBJECT'):
                 raise ValueError("Could not leave Edit Mode")
         try:
-            commit(target, others, materials, group_names, output)
+            commit(context.scene, target, others, materials, group_names, output)
         finally:
             if editing:
                 members = set(survivors) | {target}
@@ -117,6 +125,8 @@ def merge_shells(context, objects=None, *, distance=1e-4, dissolve=False):
                 context.view_layer.objects.active = target
                 try:
                     bpy.ops.object.mode_set(mode='EDIT')
+                    for obj, state in edit_states.items():
+                        restore_edit_selection(obj, *state)
                 finally:
                     for obj in changed:
                         obj.select_set(obj not in members)
@@ -134,11 +144,76 @@ class NothingToDo(ValueError):
 
 # --------------------------------------------------------------------------- combine / commit
 
+def validate_attribute_types(objects):
+    schema = {}
+    for obj in objects:
+        for attr in obj.data.attributes:
+            layout = (attr.domain, attr.data_type)
+            if schema.setdefault(attr.name, layout) != layout:
+                raise ValueError(f"Attribute '{attr.name}' has incompatible types or domains")
+
+
+def selection_key(element):
+    if isinstance(element, bmesh.types.BMFace):
+        return element.index
+    if isinstance(element, bmesh.types.BMVert):
+        return tuple(element.co)
+    return frozenset(tuple(v.co) for v in element.verts)
+
+
+def edit_selection(obj):
+    bm = bmesh.from_edit_mesh(obj.data)
+    bm.faces.index_update()
+    active = bm.faces.active.index if bm.faces.active else None
+    return active, [(type(e), selection_key(e)) for e in bm.select_history]
+
+
+def remap_edit_faces(mesh, provenance, active, history):
+    # Target faces come first in the combined mesh. If a selected face was
+    # split, keep the largest surviving fragment active.
+    wanted = {index for cls, index in history if cls == bmesh.types.BMFace}
+    wanted.add(active)
+    mapped, areas = {}, {}
+    if provenance is not None and wanted != {None}:
+        for face, item in zip(mesh.polygons, provenance.data):
+            src = item.value - 1
+            if src in wanted and face.area > areas.get(src, -1):
+                areas[src] = face.area
+                mapped[src] = face.index
+    history = [(cls, mapped[key] if cls == bmesh.types.BMFace else key) for cls, key in history
+               if cls != bmesh.types.BMFace or key in mapped]
+    return mapped.get(active), history
+
+
+def restore_edit_selection(obj, active, history):
+    bm = bmesh.from_edit_mesh(obj.data)
+    wanted = set(history)
+    if active is not None:
+        wanted.add((bmesh.types.BMFace, active))
+    found = {}
+    classes = {cls for cls, _ in wanted}
+    bm.faces.index_update()
+    for cls, elements in ((bmesh.types.BMVert, bm.verts), (bmesh.types.BMEdge, bm.edges),
+                          (bmesh.types.BMFace, bm.faces)):
+        if cls not in classes:
+            continue
+        for element in elements:
+            key = (cls, selection_key(element))
+            if key in wanted:
+                found[key] = element
+    bm.faces.active = found.get((bmesh.types.BMFace, active))
+    bm.select_history.clear()
+    for key in history:
+        if key in found:
+            found[key].select_set(True)
+            bm.select_history.add(found[key])
+    bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
+
+
 def combined_mesh(target, others, materials, groups):
     """Copy the operands into the target's space, with matching UV maps, materials and vertex groups."""
     to_local = target.matrix_world.inverted_safe()
     bm = bmesh.new()
-    target_uvs = [uv.name for uv in target.data.uv_layers]
     try:
         bm.from_mesh(target.data)
         for obj in others:
@@ -148,10 +223,6 @@ def combined_mesh(target, others, materials, groups):
                 mesh.transform(matrix)
                 if matrix.determinant() < 0:
                     mesh.flip_normals()
-                names = {uv.name for uv in mesh.uv_layers}
-                for i, uv in enumerate(mesh.uv_layers):
-                    if uv.name not in target_uvs and i < len(target_uvs) and target_uvs[i] not in names:
-                        uv.name = target_uvs[i]
                 remap = []
                 for material in [slot.material for slot in obj.material_slots] or [None]:
                     if material not in materials and (materials or material is not None):
@@ -184,7 +255,7 @@ def combined_mesh(target, others, materials, groups):
         bm.free()
 
 
-def commit(target, others, materials, group_names, result):
+def commit(scene, target, others, materials, group_names, result):
     mesh = target.data
     if mesh.users > 1:
         mesh = mesh.copy()
@@ -211,75 +282,97 @@ def commit(target, others, materials, group_names, result):
     mesh.update()
     consumed = set(others)
     # Keep the pose of any child that remains in the scene when its parent is absorbed.
-    children = {child: child.matrix_world.copy() for obj in others for child in obj.children
-                if child not in consumed}
-    for child, matrix in children.items():
-        child.parent = None
-        child.matrix_world = matrix
+    children = [(child, child.matrix_world.copy()) for obj in others for child in obj.children
+                if child not in consumed and child.name in scene.objects]
+    for child, world in children:
+        # The world transform can contain shear. Keep the local basis and put
+        # the full affine parent change in matrix_parent_inverse.
+        ancestor = target
+        while ancestor is not None and ancestor != child:
+            ancestor = ancestor.parent
+        if ancestor == child:
+            child.parent = None
+            child.matrix_world = world
+            continue
+        if child.parent_type == 'OBJECT':
+            parent_space = child.parent.matrix_world @ child.matrix_parent_inverse
+        else:
+            parent_space = world @ child.matrix_basis.inverted_safe()
+        inverse = target.matrix_world.inverted_safe() @ parent_space
+        child.parent = target
+        child.parent_type = 'OBJECT'
+        child.matrix_parent_inverse = inverse
+    if others:
+        unlink_consumed(scene, consumed)
     for obj in others:
-        data = obj.data
-        bpy.data.objects.remove(obj, do_unlink=True)
-        if data.users == 0:
-            bpy.data.meshes.remove(data)
+        if obj.users == 0:
+            data = obj.data
+            bpy.data.objects.remove(obj)
+            if data.users == 0:
+                bpy.data.meshes.remove(data)
+
+
+def unlink_consumed(scene, objects):
+    # A collection can itself be linked into multiple scenes. Copy the affected
+    # path in this scene before removing an object from such a collection.
+    shared = {c for other in bpy.data.scenes if other != scene for c in other.collection.children_recursive}
+    copies = {}
+    visited = set()
+
+    def visit(collection):
+        if collection in visited:
+            return
+        visited.add(collection)
+        for child in list(collection.children):
+            if child in shared:
+                if not any(obj.name in child.all_objects for obj in objects):
+                    continue
+                if child not in copies:
+                    copies[child] = child.copy()
+                collection.children.unlink(child)
+                child = copies[child]
+                collection.children.link(child)
+            visit(child)
+        for obj in objects:
+            if obj.name in collection.objects:
+                collection.objects.unlink(obj)
+
+    visit(scene.collection)
 
 
 # --------------------------------------------------------------------------- the merge
 
-def compute(source, distance, dissolve):
+def compute(source, distance, dissolve, tag_name):
     """A new mesh with the merged shell of `source` (not modified) and the statistics."""
     bm = bmesh.new()
     bm.from_mesh(source)
     try:
-        return _compute(bm, source, distance, dissolve)
+        return _compute(bm, source, distance, dissolve, tag_name)
     finally:
         bm.free()
 
 
-def _compute(bm, source, distance, dissolve):
+def _compute(bm, source, distance, dissolve, tag_name):
     if not bm.faces:
         raise NothingToDo("The mesh has no faces")
-    tolerance = max(distance, 1e-6)
     n_faces = len(bm.faces)
-    tag = bm.faces.layers.int.new(TAG)
+    tag = bm.faces.layers.int.new(tag_name)
     for i, f in enumerate(bm.faces):
         f[tag] = i + 1
-    input_kd = kd_tree([v.co for v in bm.verts])
-    pieces = components(bm)
+    pieces = separate_shells(bm)
     pieces_before = len(pieces)
-
-    # Weld inside each piece (a box exported with split vertices is still one closed box), then the open pieces
-    # among themselves (six separate quads may form a box).
-    for piece in pieces:
-        bmesh.ops.remove_doubles(bm, verts=list({v for f in piece for v in f.verts}), dist=distance)
-    pieces = [(p, is_closed(p)) for p in components(bm)]
-    loose = [p for p, closed in pieces if not closed]
-    if len(loose) > 1:
-        before = len(bm.verts)
-        bmesh.ops.remove_doubles(bm, verts=list({v for p in loose for f in p for v in f.verts}), dist=distance)
-        if len(bm.verts) != before:
-            pieces = [(p, is_closed(p)) for p in components(bm)]
-
-    # Identical copies of a piece (pasted twice): keep one.
-    unique = []
-    seen = {}
-    for piece, closed in pieces:
-        lo, hi = bounds(piece)
-        rough = (len(piece), tuple(round(c / tolerance) for c in (*lo, *hi)))
-        if rough in seen:
-            key = frozenset(face_key(f, tolerance) for f in piece)
-            if key in seen[rough]:
-                bmesh.ops.delete(bm, geom=piece, context='FACES')
-                continue
-            seen[rough].add(key)
-        else:
-            # The key of the first piece with this size is only needed once a second one turns up.
-            seen[rough] = LazyKeys(piece, tolerance)
-        unique.append((piece, closed))
+    pieces = [(p, is_closed(p, repair=bm)) for p in pieces]
+    kind = np.full(n_faces + 1, OPEN, np.int8)
+    piece_of = np.zeros(n_faces + 1, np.int32)
+    for index, (piece, closed) in enumerate(pieces):
+        for f in piece:
+            kind[f[tag]] = CLOSED if closed else OPEN
+            piece_of[f[tag]] = index
 
     temp = []           # every temporary mesh; all are removed except the returned result
     out = bmesh.new()
     try:
-        # The welded input, before any cut: where the output edges, vertices and faces take their data from.
+        # Keep the original edges and corners, including those on subsequently deleted faces.
         base = new_mesh(temp, "Merge Shells base")
         bm.to_mesh(base)
         base_edges = face_edges(bm, tag)
@@ -287,15 +380,16 @@ def _compute(bm, source, distance, dissolve):
         base_kd = kd_tree([v.co for v in bm.verts])
         base_corners = {f[tag]: [(v.index, v.co.copy()) for v in f.verts] for f in bm.faces}
 
-        info = describe(unique, tolerance)
-        if cut_open_crossings(bm, info, temp):
-            info = describe([(p, is_closed(p)) for p in components(bm)], tolerance)
-        kind = np.full(n_faces + 1, OPEN, np.int8)
-        piece_of = np.zeros(n_faces + 1, np.int32)
-        for index, (piece, closed, _, _) in enumerate(info):
+        info = describe(pieces, distance)
+        if merge_perforated(bm, info, tag, temp):
+            pieces = [(p, is_closed(p)) for p in components(bm)]
+        pieces = weld_input_sheets(bm, pieces, tag, kind, distance)
+        info = describe(unique_solids(bm, pieces), distance)
+        if cut_open_crossings(bm, info, temp, tag_name):
+            info = describe([(p, is_closed(p)) for p in components(bm)], distance)
+        for piece, closed, _, _ in info:
             for f in piece:
                 kind[f[tag]] = CLOSED if closed else OPEN
-                piece_of[f[tag]] = index
         closed = [i for i, p in enumerate(info) if p[1]]
         opened = [i for i, p in enumerate(info) if not p[1]]
         touching = overlapping(info, closed, closed)
@@ -311,24 +405,33 @@ def _compute(bm, source, distance, dissolve):
             # Pieces that do not touch can share one operand mesh: few operands, few mesh copies.
             layers = colour(union, touching)
             meshes = [piece_mesh(bm, faces_of(layer), temp) for layer in layers]
-            closed_part = union_meshes(meshes, temp) if len(meshes) > 1 else meshes[0]
+            closed_part = union_meshes(meshes, temp, tag_name) if len(meshes) > 1 else meshes[0]
         if near_closed:
             closed_part = join_meshes([m for m in (closed_part, piece_mesh(bm, faces_of(near_closed), temp)) if m],
                                       temp)
         if near_open:
             open_mesh = piece_mesh(bm, faces_of(near_open), temp)
-            parts += cut_open(open_mesh, closed_part, temp)
+            parts += cut_open(open_mesh, closed_part, temp, tag_name)
         elif closed_part is not None:
             parts.append(closed_part)
         for mesh in parts:
             out.from_mesh(mesh)
-        out_tag = out.faces.layers.int.get(TAG)
-        if out_tag is None or any(not 1 <= f[out_tag] <= n_faces for f in out.faces):
+        out_tag = out.faces.layers.int.get(tag_name)
+        if out.faces and (out_tag is None or any(not 1 <= f[out_tag] <= n_faces for f in out.faces)):
             raise ValueError("Merge Shells could not identify the original faces")
-        remove_coincident(out, out_tag, kind, tolerance)
-        bmesh.ops.remove_doubles(out, verts=out.verts, dist=distance)
-        if split_t_junctions(out, tolerance):
-            bmesh.ops.remove_doubles(out, verts=out.verts, dist=distance)
+        # The solid solver already returns a welded surface. Even neighboring
+        # vertices of the same closed shell can be closer than the weld distance.
+        if union and not opened:
+            clean = weld_closed(out, distance)
+            if clean is not None:
+                out.free()
+                out = clean
+                out_tag = out.faces.layers.int.get(tag_name)
+        if opened:
+            remove_coincident(out, out_tag, kind, distance)
+            weld_sheets(out, out_tag, kind, distance)
+            if split_t_junctions(out, distance):
+                weld_sheets(out, out_tag, kind, distance)
         # Face material and shading from the input face (the Manifold solver does not keep material indices);
         # the other face attributes are copied on the final mesh.
         materials = np.zeros(len(source.polygons), np.int32)
@@ -338,16 +441,18 @@ def _compute(bm, source, distance, dissolve):
         for f in out.faces:
             f.material_index = int(materials[f[out_tag] - 1])
             f.smooth = bool(smooth[f[out_tag] - 1])
-        src_edge = edge_sources(out, out_tag, base_edges, tolerance)
+        src_edge = edge_sources(out, out_tag, base_edges, distance)
+        restore_edge_flags(out, base, distance)
+        restore_corner_strings(out, out_tag, source)
         if dissolve:
-            layer = out.edges.layers.int.new("_uvw_merge_edge")
+            layer = out.edges.layers.int.new("_uvw_merge_" + uuid4().hex)
             for e, index in zip(out.edges, src_edge):
                 e[layer] = index
-                if index < 0:   # a cut edge: no seam or sharp flag interpolated by the solver
-                    e.seam, e.smooth = False, True
             # Only where the merge made edges: cut edges and edges between faces of different pieces.
-            joints = [e for e in out.edges if e.link_faces and (
-                e[layer] < 0 or len({piece_of[f[out_tag]] for f in e.link_faces}) > 1)]
+            compatible = dissolve_compatible(out, out_tag, source)
+            joints = [e for e in out.edges if e.is_manifold and
+                      (e[layer] < 0 or len({piece_of[f[out_tag]] for f in e.link_faces}) > 1)
+                      and compatible(e)]
             if joints:
                 bmesh.ops.dissolve_limit(out, angle_limit=DISSOLVE_ANGLE, use_dissolve_boundaries=False,
                                          verts=list({v for e in joints for v in e.verts}), edges=joints,
@@ -355,9 +460,17 @@ def _compute(bm, source, distance, dissolve):
             src_edge = [e[layer] for e in out.edges]
             out.edges.layers.int.remove(layer)
         tags = [f[out_tag] for f in out.faces]
-        point_src = point_sources(out, out_tag, base_kd, base_corners, tolerance)
+        point_src = point_sources(out, out_tag, base_kd, base_corners, distance)
         pieces_after = len(components(out))
-        welded = sum(max(0, len(input_kd.find_range(v.co, tolerance)) - 1) for v in out.verts)
+        # Count distinct input vertices that actually ended up at one output vertex.
+        tree = kd_tree(v.co for v in out.verts)
+        counts = defaultdict(int)
+        if out.verts:
+            for v in source.vertices:
+                _, index, gap = tree.find(v.co)
+                if gap <= distance:
+                    counts[index] += 1
+        welded = sum(n - 1 for n in counts.values())
         result = new_mesh(temp, "Merge Shells result")
         deform = out.verts.layers.deform.active
         if deform is not None:
@@ -372,7 +485,6 @@ def _compute(bm, source, distance, dissolve):
             raise NothingToDo("Nothing to merge: the pieces do not overlap or touch")
         restore_attributes(result, source, base, np.array(tags, np.int64) - 1, np.array(src_edge, np.int64),
                            point_src)
-        result.attributes.remove(result.attributes[TAG])
         restore_deform(result, base, point_src)
         temp.remove(result)
         return result, {"pieces_before": pieces_before, "pieces_after": pieces_after,
@@ -385,8 +497,8 @@ def _compute(bm, source, distance, dissolve):
 
 # --------------------------------------------------------------------------- helpers: topology
 
-def components(bm):
-    """Face lists of the connected pieces (faces sharing a vertex)."""
+def components(bm, manifold_edges=False):
+    """Group faces through vertices for connectivity or manifold edges for volume classification."""
     seen = set()
     result = []
     for start in bm.faces:
@@ -395,8 +507,10 @@ def components(bm):
         seen.add(start)
         piece, stack = [start], [start]
         while stack:
-            for v in stack.pop().verts:
-                for f in v.link_faces:
+            face = stack.pop()
+            links = (e for e in face.edges if e.is_manifold) if manifold_edges else face.verts
+            for link in links:
+                for f in link.link_faces:
                     if f not in seen:
                         seen.add(f)
                         piece.append(f)
@@ -405,9 +519,60 @@ def components(bm):
     return result
 
 
-def is_closed(piece):
+def weld_input_sheets(bm, pieces, tag, kind, distance):
+    # Resolve opposite-facing sheets before remove_doubles can discard their winding.
+    loose = [p for p, closed in pieces if not closed]
+    if loose:
+        before = len(bm.faces), len(bm.verts)
+        if len(loose) > 1:
+            remove_coincident(bm, tag, kind, distance, [f for p in loose for f in p])
+        # Join split face exports along their borders. Keep enclosed volumes independent.
+        borders = {v for p in loose for f in p if f.is_valid for e in f.edges if e.is_boundary for v in e.verts}
+        if borders:
+            bmesh.ops.remove_doubles(bm, verts=list(borders), dist=distance)
+        if (len(bm.faces), len(bm.verts)) != before:
+            return [(p, is_closed(p, repair=bm)) for p in separate_shells(bm)]
+    return pieces
+
+
+def unique_solids(bm, pieces):
+    # Identical solids can be removed without a Boolean. Keys use the actual
+    # coordinates. Near-coincident geometry still goes through the solid union.
+    unique = []
+    seen = defaultdict(list)
+    for piece, closed in pieces:
+        if closed:
+            key = (len(piece), *(tuple(co) for co in bounds(piece)))
+            candidates = seen[key]
+            if candidates:
+                geometry = piece_key(piece)
+                if any(geometry == piece_key(candidate) for candidate in candidates):
+                    bmesh.ops.delete(bm, geom=piece, context='FACES')
+                    continue
+            candidates.append(piece)
+        unique.append((piece, closed))
+
+    return unique
+
+
+def separate_shells(bm):
+    """Detach sheets that meet only at a non-manifold edge or a bow-tie vertex."""
+    pieces = components(bm, manifold_edges=True)
+    seen = set()
+    for i, faces in enumerate(pieces):
+        vertices = {v for f in faces for v in f.verts}
+        if not vertices.isdisjoint(seen):
+            split = bmesh.ops.split(bm, geom=faces)
+            pieces[i] = [f for f in split['geom'] if isinstance(f, bmesh.types.BMFace)]
+        seen.update(vertices)
+    return pieces
+
+
+def is_closed(piece, repair=None):
     """Watertight, consistently wound, outward facing (positive volume). `piece` is a whole connected part."""
     edges = {e for f in piece for e in f.edges}
+    if repair is not None and any(e.is_manifold and not e.is_contiguous for e in edges):
+        bmesh.ops.recalc_face_normals(repair, faces=piece)
     if not all(e.is_contiguous for e in edges):
         return False
     verts = {v for e in edges for v in e.verts}
@@ -449,25 +614,6 @@ def overlapping(info, first, second):
     return sorted(pairs)
 
 
-class LazyKeys:
-    """A set of piece keys that computes the key of its first piece only when asked."""
-
-    def __init__(self, piece, tolerance):
-        self.piece, self.tolerance, self.keys = piece, tolerance, None
-
-    def _fill(self):
-        if self.keys is None:
-            self.keys = {frozenset(face_key(f, self.tolerance) for f in self.piece)}
-
-    def __contains__(self, key):
-        self._fill()
-        return key in self.keys
-
-    def add(self, key):
-        self._fill()
-        self.keys.add(key)
-
-
 def describe(pieces, tolerance):
     """(faces, closed, low corner, high corner) per piece, the box grown by the tolerance."""
     grow = Vector((tolerance,) * 3)
@@ -490,8 +636,8 @@ def colour(nodes, pairs):
     return [groups[c] for c in sorted(groups)]
 
 
-def face_key(face, tolerance):
-    return frozenset(tuple(round(c / tolerance) for c in v.co) for v in face.verts)
+def piece_key(piece):
+    return frozenset(frozenset(tuple(v.co) for v in face.verts) for face in piece)
 
 
 def kd_tree(points):
@@ -522,7 +668,7 @@ def on_segment(point, a, b, tolerance):
 
 
 def edge_sources(bm, tag, base_edges, tolerance):
-    """Per output edge: the index of the input edge it lies on (it is that edge or a piece of it), else -1."""
+    """Per output edge: input edge it lies on (including subsegments), or -1 for a new cut."""
     result = []
     for e in bm.edges:
         a, b = e.verts[0].co, e.verts[1].co
@@ -536,6 +682,60 @@ def edge_sources(bm, tag, base_edges, tolerance):
                 break
         result.append(found)
     return result
+
+
+def restore_edge_flags(bm, base, distance):
+    # Source edges may belong to a discarded duplicate or contact face. Look
+    # them up geometrically so the choice of Boolean face owner is immaterial.
+    marked = [(base.vertices[e.vertices[0]].co.copy(), base.vertices[e.vertices[1]].co.copy(),
+               e.use_seam, e.use_edge_sharp) for e in base.edges if e.use_seam or e.use_edge_sharp]
+    if marked:
+        tree = kd_tree((p + q) / 2 for p, q, _, _ in marked)
+        radius = max((q - p).length for p, q, _, _ in marked) / 2 + distance
+    for e in bm.edges:
+        e.seam, e.smooth = False, True
+        if marked:
+            a, b = (v.co for v in e.verts)
+            for _, i, _ in tree.find_range((a + b) / 2, radius):
+                p, q, seam, sharp = marked[i]
+                if on_segment(a, p, q, distance) and on_segment(b, p, q, distance):
+                    e.seam |= seam
+                    e.smooth &= not sharp
+
+
+def weld_closed(bm, distance):
+    """Accept a post-Boolean weld only if every closed face and its area survive."""
+    if not bmesh.ops.find_doubles(bm, verts=bm.verts, dist=distance)['targetmap']:
+        return None
+    clean = bm.copy()
+    areas = [(f, f.calc_area()) for f in clean.faces]
+    bmesh.ops.remove_doubles(clean, verts=clean.verts, dist=distance)
+    if (len(clean.faces) == len(areas) and all(e.is_contiguous for e in clean.edges)
+            and all(v.is_manifold for v in clean.verts)
+            and all(f.is_valid and abs(f.calc_area() - a) <= 1e-6 * a for f, a in areas)):
+        return clean
+    clean.free()
+    return None
+
+
+def weld_sheets(bm, tag, kind, distance):
+    fixed = {v for f in bm.faces if kind[f[tag]] == CLOSED for v in f.verts}
+    movable = [v for v in bm.verts if v not in fixed]
+    if not movable:
+        return
+    bmesh.ops.remove_doubles(bm, verts=movable, dist=distance)
+    # Attach sheets to a solid without ever merging two vertices of that solid.
+    if fixed:
+        fixed = list(fixed)
+        tree = kd_tree(v.co for v in fixed)
+        targets = {}
+        for v in movable:
+            if v.is_valid:
+                _, i, gap = tree.find(v.co)
+                if gap <= distance:
+                    targets[v] = fixed[i]
+        if targets:
+            bmesh.ops.weld_verts(bm, targetmap=targets)
 
 
 def split_t_junctions(bm, tolerance):
@@ -572,7 +772,7 @@ def split_t_junctions(bm, tolerance):
     return bool(splits)
 
 
-def remove_coincident(bm, tag, kind, tolerance):
+def remove_coincident(bm, tag, kind, tolerance, faces=None):
     """Delete duplicate faces and back-to-back contact faces (same vertex positions). Faces of closed pieces win
     over faces of open pieces."""
     tree = kd_tree([v.co for v in bm.verts])
@@ -591,18 +791,31 @@ def remove_coincident(bm, tag, kind, tolerance):
             if a != b:
                 parent[max(a, b)] = min(a, b)
     groups = defaultdict(list)
-    for f in bm.faces:
+    for f in bm.faces if faces is None else faces:
         key = frozenset(root(v.index) for v in f.verts)
         if len(key) == len(f.verts) >= 3:
             groups[key].append(f)
+    # The spatial groups are broad-phase only. A chain of near vertices
+    # can span more than the requested Euclidean distance.
+    candidates = []
+    for group in groups.values():
+        while len(group) > 1:
+            first, *rest = group
+            matches, group = [first], []
+            for face in rest:
+                if all(any((v.co - w.co).length <= tolerance for w in face.verts) for v in first.verts):
+                    matches.append(face)
+                else:
+                    group.append(face)
+            candidates.append(matches)
     doomed = []
-    for faces in groups.values():
+    for faces in candidates:
         if len(faces) < 2:
             continue
         closed = [f for f in faces if kind[f[tag]] == CLOSED]
         if closed:
             doomed += [f for f in faces if kind[f[tag]] != CLOSED]
-            faces = closed
+            continue  # the Boolean owns the topology of closed surfaces
         normal = faces[0].normal
         same = [f for f in faces if f.normal.dot(normal) >= 0]
         opposite = [f for f in faces if f.normal.dot(normal) < 0]
@@ -680,22 +893,22 @@ def mesh_volume(mesh):
         bm.free()
 
 
-def union_meshes(meshes, temp):
+def union_meshes(meshes, temp, tag_name):
     """Union of closed piece meshes: Manifold solver (fast), Exact solver when Manifold gives a broken result."""
     volumes = [mesh_volume(m)[0] for m in meshes]
     result = boolean(meshes[0], meshes[1:], 'UNION', 'MANIFOLD', temp)
     volume, closed = mesh_volume(result)
     # A failed solver returns the first operand or nothing: every operand must have faces in the result (one fully
     # inside the others is left to the Exact solver too).
-    kept = face_tags(result)
+    kept = face_tags(result, tag_name)
     if (closed and result.polygons and max(volumes) * (1 - 1e-4) <= volume <= sum(volumes) * (1 + 1e-4)
-            and all(face_tags(m) & kept for m in meshes)):
+            and all(face_tags(m, tag_name) & kept for m in meshes)):
         return result
     return boolean(join_meshes(meshes, temp), [], 'UNION', 'EXACT', temp, use_self=True)
 
 
-def face_tags(mesh):
-    attribute = mesh.attributes.get(TAG)
+def face_tags(mesh, tag_name):
+    attribute = mesh.attributes.get(tag_name)
     if attribute is None or not mesh.polygons:
         return set()
     values = np.zeros(len(mesh.polygons), np.int32)
@@ -717,7 +930,107 @@ def sheet_mesh(mesh, temp):
     return sheet
 
 
-def cut_open_crossings(bm, info, temp):
+def merge_perforated(bm, info, tag, temp):
+    """Union overlapping open volumes with one planar hole, then discard the caps.
+    Sheets and inward shells have no positive enclosed volume and stay on the sheet path.
+    Closed solids are processed separately so an open box cannot eat their exterior.
+    """
+    opened = [i for i, p in enumerate(info) if not p[1]]
+    pairs = overlapping(info, opened, opened)
+    caps = {}
+    for i in sorted({a for a, _ in pairs}):
+        faces = info[i][0]
+        if len(faces) < 3:
+            continue
+        border = {e for f in faces for e in f.edges if e.is_boundary}
+        # Boundary loops must be simple and planar. holes_fill can also fill
+        # multiple loops, which would turn through-openings into solid cutters.
+        if not border or any(sum(e in border for e in v.link_edges) != 2
+                             for v in {v for e in border for v in e.verts}):
+            continue
+        filled = bmesh.ops.holes_fill(bm, edges=list(border))['faces']
+        if len(filled) == 1:
+            cap = filled[0]
+            centre = cap.calc_center_median()
+            radius = max((v.co - centre).length for v in cap.verts)
+            if (all(abs((v.co - centre).dot(cap.normal)) <= radius * 1e-6 for v in cap.verts)
+                    and is_closed([*faces, cap])):
+                cap[tag] = -i - 1
+                caps[i] = cap
+                continue
+        bmesh.ops.delete(bm, geom=filled, context='FACES_ONLY')
+
+    pairs = [(i, j) for i, j in pairs if i in caps and j in caps]
+    members = sorted({i for i, _ in pairs})
+    if members:
+        operands = [piece_mesh(bm, [f for i in layer for f in (*info[i][0], caps[i])], temp)
+                    for layer in colour(members, pairs)]
+        result = union_meshes(operands, temp, tag.name)
+        originals = [f for i in members for f in info[i][0]]
+        first = len(bm.faces)
+        bm.from_mesh(result)
+        bm.faces.ensure_lookup_table()
+        cap_parts = [f for f in bm.faces[first:] if f[tag] < 0]
+        # On an exactly coplanar overlap, the solver can assign exterior area to
+        # a cap even though a real face covers it. Recover only that intersection.
+        neighbors = defaultdict(list)
+        for i, j in pairs:
+            neighbors[i].extend(info[j][0])
+        for face in cap_parts:
+            recover_cap_surface(bm, face, neighbors[-face[tag] - 1])
+        bmesh.ops.delete(bm, geom=originals + cap_parts, context='FACES')
+    if caps:
+        bmesh.ops.delete(bm, geom=list(caps.values()), context='FACES')
+    return bool(members)
+
+
+def recover_cap_surface(bm, patch, candidates):
+    normal = patch.normal
+    origin = patch.verts[0].co
+    axis = normal.orthogonal().normalized()
+    across = normal.cross(axis)
+
+    def project(face):
+        return [Vector(((v.co - origin).dot(axis), (v.co - origin).dot(across))) for v in face.verts]
+
+    boundary = project(patch)
+    low = [min(p[k] for p in boundary) for k in (0, 1)]
+    high = [max(p[k] for p in boundary) for k in (0, 1)]
+    epsilon = max(high[k] - low[k] for k in (0, 1)) * 1e-7
+    coordinates, polygons, sources = list(boundary), [list(range(len(boundary)))], [patch]
+    for face in candidates:
+        if normal.dot(face.normal) < .999999 or any(abs((v.co - origin).dot(normal)) > epsilon for v in face.verts):
+            continue
+        projected = project(face)
+        if any(max(p[k] for p in projected) <= low[k] or min(p[k] for p in projected) >= high[k]
+               for k in (0, 1)):
+            continue
+        polygons.append(list(range(len(coordinates), len(coordinates) + len(projected))))
+        coordinates.extend(projected)
+        sources.append(face)
+    if len(sources) == 1:
+        return
+    points, _, cells, origins, _, owners = delaunay_2d_cdt(coordinates, [], polygons, 4, epsilon, True)
+    originals = [v for f in sources for v in f.verts]
+    vertices = {}
+    for cell, ids in zip(cells, owners):
+        if 0 not in ids or len(ids) < 2:
+            continue
+        source = sources[next(i for i in ids if i)]
+        for i in cell:
+            if i not in vertices:
+                # Keep exact input coordinates wherever the planar overlay reused a corner.
+                if origins[i]:
+                    co = originals[origins[i][0]].co
+                else:
+                    co = origin + axis * points[i].x + across * points[i].y
+                vertices[i] = bm.verts.new(co)
+        face = bm.faces.new([vertices[i] for i in cell], source)
+        for loop in face.loops:
+            loop.copy_from_face_interp(source)
+
+
+def cut_open_crossings(bm, info, temp, tag_name):
     """Cut open pieces that cross other open pieces along the crossing lines (nothing is removed: an open piece
     has no inside). Changes `bm`; returns whether anything was cut."""
     opened = [i for i, p in enumerate(info) if not p[1]]
@@ -732,8 +1045,8 @@ def cut_open_crossings(bm, info, temp):
     for layer in colour(sorted(links), pairs):
         target = piece_mesh(bm, faces_of(layer), temp)
         others = sheet_mesh(piece_mesh(bm, faces_of(sorted({j for i in layer for j in links[i]})), temp), temp)
-        cut = boolean_faces(target, others, 'DIFFERENCE', temp)
-        if len(cut.polygons) > len(target.polygons) and same_face_areas(target, cut):
+        cut = boolean_faces(target, others, 'DIFFERENCE', temp, tag_name)
+        if len(cut.polygons) > len(target.polygons) and same_face_areas(target, cut, tag_name):
             replaced.append((faces_of(layer), cut))
     if not replaced:
         return False
@@ -743,30 +1056,30 @@ def cut_open_crossings(bm, info, temp):
     return True
 
 
-def cut_open(open_mesh, closed_mesh, temp):
+def cut_open(open_mesh, closed_mesh, temp, tag_name):
     """Cut open pieces by the closed surface (keep what is outside) and the closed surface along the open pieces,
     so they can be welded. Returns the two new meshes."""
-    outside = boolean_faces(open_mesh, closed_mesh, 'DIFFERENCE', temp)
+    outside = boolean_faces(open_mesh, closed_mesh, 'DIFFERENCE', temp, tag_name)
     # The closed surface cut along the open pieces: subtract the open pieces made double-sided (a closed shell
     # without volume, so nothing is inside it and only the cut remains).
     sheet = sheet_mesh(open_mesh, temp)
-    cut = boolean_faces(closed_mesh, sheet, 'DIFFERENCE', temp)
-    if not same_face_areas(closed_mesh, cut):
+    cut = boolean_faces(closed_mesh, sheet, 'DIFFERENCE', temp, tag_name)
+    if not same_face_areas(closed_mesh, cut, tag_name):
         cut = closed_mesh   # the solver lost a part of the closed surface: keep it uncut
     return [outside, cut]
 
 
-def boolean_faces(target, cutter, operation, temp):
+def boolean_faces(target, cutter, operation, temp, tag_name):
     """Faces of the target after an Exact boolean, preserving their original winding."""
     normals = {value.value: polygon.normal for value, polygon in
-               zip(target.attributes[TAG].data, target.polygons)}
+               zip(target.attributes[tag_name].data, target.polygons)}
     result = boolean(target, [cutter], operation, 'EXACT', temp)
     if not result.polygons:
         return result
     bm = bmesh.new()
     try:
         bm.from_mesh(result)
-        tag = bm.faces.layers.int.get(TAG)
+        tag = bm.faces.layers.int.get(tag_name)
         if tag is None or any(f[tag] == 0 for f in bm.faces):
             raise ValueError("Merge Shells could not identify the original faces after cutting")
         bmesh.ops.delete(bm, geom=[f for f in bm.faces if f[tag] not in normals], context='FACES')
@@ -789,11 +1102,11 @@ def join_meshes(meshes, temp):
     return result
 
 
-def same_face_areas(original, cut):
+def same_face_areas(original, cut, tag_name):
     def by_source(mesh):
         areas = defaultdict(float)
         if mesh.polygons:
-            for value, face in zip(mesh.attributes[TAG].data, mesh.polygons):
+            for value, face in zip(mesh.attributes[tag_name].data, mesh.polygons):
                 areas[value.value] += face.area
         return areas
 
@@ -849,6 +1162,54 @@ def restore_deform(mesh, source, point_src):
         out.free()
 
 
+def restore_corner_strings(bm, tag, source):
+    """Boolean interpolation has no meaning for strings. Use the nearest source
+    corner on the originating face, including exact matches on untouched faces."""
+    for attr in source.attributes:
+        if (attr.domain, attr.data_type) != ('CORNER', 'STRING'):
+            continue
+        layer = bm.loops.layers.string.get(attr.name) or bm.loops.layers.string.new(attr.name)
+        for face in bm.faces:
+            poly = source.polygons[face[tag] - 1]
+            corners = [(source.vertices[i].co, attr.data[j].value)
+                       for i, j in zip(poly.vertices, poly.loop_indices)]
+            for loop in face.loops:
+                loop[layer] = min(corners, key=lambda c: (c[0] - loop.vert.co).length_squared)[1]
+
+
+def dissolve_compatible(bm, tag, source):
+    """Check authored face values and both sides of every UV island before dissolving a joint."""
+    columns = []
+    for attr in source.attributes:
+        if attr.domain != 'FACE' or attr.name.startswith('.') or attr.name in ('material_index', 'sharp_face'):
+            continue
+        if attr.data_type == 'STRING':
+            columns.append([item.value for item in attr.data])
+        elif attr.data_type in _ATTRIBUTE_ACCESS:
+            prop, width, dtype = _ATTRIBUTE_ACCESS[attr.data_type]
+            values = np.empty((len(attr.data), width), dtype)
+            attr.data.foreach_get(prop, values.ravel())
+            columns.append([row.tobytes() for row in values])
+    uvs = list(bm.loops.layers.uv.values())
+    strings = list(bm.loops.layers.string.values())
+
+    def compatible(edge):
+        a, b = edge.link_faces
+        if (edge.seam or not edge.smooth or a.smooth != b.smooth or a.material_index != b.material_index
+                or any(col[a[tag] - 1] != col[b[tag] - 1] for col in columns)):
+            return False
+        left, right = edge.link_loops
+        for loop in (left, left.link_loop_next):
+            other = right if right.vert == loop.vert else right.link_loop_next
+            if any((loop[uv].uv - other[uv].uv).length > 1e-6 for uv in uvs):
+                return False
+            if any(loop[layer] != other[layer] for layer in strings):
+                return False
+        return True
+
+    return compatible
+
+
 def restore_attributes(out, source, base, face_src, edge_src, point_src):
     """Face attributes from the input face each output face comes from, edge attributes from the input edge each
     output edge lies on (new cut edges get the default value), point attributes from the input vertex or
@@ -865,8 +1226,10 @@ def restore_attributes(out, source, base, face_src, edge_src, point_src):
         valid = mapping >= 0
         index = np.where(valid, mapping, 0)
         for attribute in list(src_mesh.attributes):
-            if (attribute.domain != domain or attribute.name.startswith('.') or attribute.name in (TAG, 'position')):
+            if (attribute.domain != domain or attribute.name.startswith('.') or attribute.name == 'position'):
                 continue
+            if domain == 'EDGE' and attribute.name in ('uv_seam', 'sharp_edge'):
+                continue  # already combined from both sides of each surviving edge
             if attribute.data_type == 'STRING':
                 target = out.attributes.get(attribute.name) or out.attributes.new(attribute.name, 'STRING', domain)
                 for item, i, keep in zip(target.data, index, valid):

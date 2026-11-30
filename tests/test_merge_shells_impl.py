@@ -7,6 +7,8 @@ from pathlib import Path
 import sys
 import time
 
+sys.dont_write_bytecode = True
+
 import bmesh
 import bpy
 from mathutils import Matrix, Vector
@@ -622,6 +624,96 @@ assert s["closed"] and elapsed < 2.0, (s, elapsed)
 no_leftovers(before)
 print(f'PASS 50 overlapping wall boxes ({faces_in} faces) merged in {elapsed:.2f} s', flush=True)
 
+# Volumes already touching through a welded vertex or a non-manifold edge.
+for height, common, expected_area in ((1, 1, 28), (2, 2, 30)):
+    clear()
+
+    def welded_boxes(bm):
+        box(bm, (0, 0, 0), (2, 2, 2))
+        box(bm, (0, 0, 0), (3, height, 1))
+        bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=0)
+
+    obj = make("Welded boxes", welded_boxes)
+    assert len(obj.data.vertices) == 16 - common
+    result, _ = run()
+    s = stats_of(obj.data)
+    assert result["pieces_before"] == 2 and s["pieces"] == 1 and s["closed"], (result, s)
+    assert abs(s["volume"] - (8 + height)) < 1e-5 and abs(s["area"] - expected_area) < 1e-5, s
+print('PASS penetrating volumes at a welded corner and edge', flush=True)
+
+
+def subdivided_wall(bm, spacing, *, count=50, cuts=6, hole=False, flipped=False):
+    for i in range(count):
+        x = i * spacing
+        corners = box(bm, (x, 0, 0), (x + 1, 1, 1))
+        edges = list({e for f in corners for e in f.edges})
+        grid = bmesh.ops.subdivide_edges(bm, edges=edges, cuts=cuts, use_grid_fill=True)
+        faces = [f for f in grid['geom'] if isinstance(f, bmesh.types.BMFace)]
+        if hole:
+            centre = Vector((x + .5, .5, 0))
+            bottom = min(faces, key=lambda f: (f.calc_center_median() - centre).length)
+            bmesh.ops.delete(bm, geom=[bottom], context='FACES')
+        if flipped:
+            triangles = bmesh.ops.triangulate(bm, faces=faces)['faces']
+            if i == 25:
+                triangles[0].normal_flip()
+
+
+
+clear()
+obj = make("Boxes missing one quad", lambda bm: subdivided_wall(bm, .75, hole=True))
+assert len(obj.data.polygons) == 50 * 293
+start = time.perf_counter()
+result, _ = run()
+elapsed = time.perf_counter() - start
+s = stats_of(obj.data)
+length = 1 + 49 * .75
+assert result["pieces_before"] == 50 and s["pieces"] == 1 and elapsed < 2, (result, elapsed)
+assert not s["closed"] and abs(s["area"] - (4 * length + 2 - 50 / 49)) < 1e-4, s
+assert all(abs(p.normal.x) < .5 or min(abs(p.center.x), abs(p.center.x - length)) < 1e-5
+           for p in obj.data.polygons)
+print(f'PASS 50 overlapping boxes missing one quad merged in {elapsed:.2f} s', flush=True)
+
+# A temporary bottom or top cap can overlap a real coplanar face from the other
+# wall. Only the uncovered part of the opening should survive as a hole.
+clear()
+
+
+def opposite_holes(bm):
+    for x, z in ((0, -1), (.75, 1)):
+        faces = box(bm, (x, 0, 0), (x + 1, 1, 1))
+        bmesh.ops.delete(bm, geom=[next(f for f in faces if f.normal.z == z)], context='FACES')
+
+
+obj = make("Open walls", opposite_holes)
+run()
+s = stats_of(obj.data)
+assert s["pieces"] == 1 and abs(s["area"] - 7.5) < 1e-5, s
+for z in (-1, 1):
+    assert abs(sum(p.area for p in obj.data.polygons if p.normal.z * z > .99) - 1) < 1e-5
+check_uvs(obj.data)
+print('PASS real exterior survives where it overlaps a temporary cap', flush=True)
+
+clear()
+obj = make("Inconsistent winding", lambda bm: subdivided_wall(bm, .75, count=84, cuts=9, flipped=True))
+assert len(obj.data.polygons) == 100800
+length = 1 + 83 * .75
+run()
+s = stats_of(obj.data)
+assert s["closed"] and s["pieces"] == 1 and abs(s["area"] - (4 * length + 2)) < 1e-4, s
+assert abs(s["volume"] - length) < 1e-4, s
+print('PASS one flipped triangle in a 100800-triangle wall, closed exterior area 255', flush=True)
+
+clear()
+obj = make("Narrow Boolean faces", lambda bm: subdivided_wall(bm, 1 / 64))
+run()
+s = stats_of(obj.data)
+length = 1 + 49 / 64
+assert s["closed"] and s["pieces"] == 1 and abs(s["volume"] - length) < 1e-5, s
+assert abs(s["area"] - (4 * length + 2)) < 1e-5, s
+print('PASS dense 1/64-spaced union keeps its closed surface and area', flush=True)
+
+
 # --- shelf button
 clear()
 frame_object()
@@ -630,5 +722,238 @@ assert stats_of(ctx.object.data)["pieces"] == 1
 make("Single", lambda bm: box(bm, (5, 0, 0), (6, 1, 1)))
 assert in_view(lambda: bpy.ops.uv_workbench.shelf_action(action='MERGE_SHELLS')) == {'CANCELLED'}
 print('PASS shelf button Merge Shells', flush=True)
+
+# Either side of a flush joint can carry either edge flag.
+for marked_left in (False, True):
+    clear()
+    a = make("Left", lambda bm: box(bm, (0, 0, 0), (1, 1, 1)))
+    b = make("Right", lambda bm: box(bm, (1, 0, 0), (2, 1, 1)), select=False)
+    marked = a if marked_left else b
+    for e in marked.data.edges:
+        if all(marked.data.vertices[i].co.x == 1 for i in e.vertices):
+            e.use_seam = e.use_edge_sharp = True
+    ms.merge_shells(ctx, [a, b])
+    joint = [e for e in a.data.edges if all(a.data.vertices[i].co.x == 1 for i in e.vertices)]
+    assert len(joint) == 4 and all(e.use_seam and e.use_edge_sharp for e in joint)
+print('PASS seam and sharp markings from either side of a joint', flush=True)
+
+
+def box_pair():
+    a = make("A", lambda bm: box(bm, (0, 0, 0), (1, 1, 1)))
+    b = make("B", lambda bm: box(bm, (.5, 0, 0), (1.5, 1, 1)), select=False)
+    return a, b
+
+
+clear()
+a, b = box_pair()
+for obj in (a, b):
+    obj.data.uv_layers[0].name = obj.name + ' Albedo'
+    obj.data.uv_layers[1].name = obj.name + ' Lightmap'
+# Give each UV map a distinct offset on its object's untouched cap.
+caps = {}
+for obj, x in ((a, 0), (b, 1.5)):
+    cap = next(f for f in obj.data.polygons if abs(f.center.x - x) < 1e-6)
+    for layer in obj.data.uv_layers:
+        offset = len(caps) * 3
+        for i in cap.loop_indices:
+            layer.data[i].uv.x += offset
+        caps[layer.name] = {tuple(obj.data.vertices[v].co): tuple(layer.data[i].uv)
+                            for v, i in zip(cap.vertices, cap.loop_indices)}
+ms.merge_shells(ctx, [a, b])
+assert set(a.data.uv_layers.keys()) == set(caps)
+for name, expected in caps.items():
+    layer = a.data.uv_layers[name]
+    cap = next(f for f in a.data.polygons if {tuple(a.data.vertices[v].co) for v in f.vertices} == expected.keys())
+    for v, i in zip(cap.vertices, cap.loop_indices):
+        assert tuple(layer.data[i].uv) == expected[tuple(a.data.vertices[v].co)]
+print('PASS four independent UV maps retain names and corner values', flush=True)
+
+clear()
+a, b = box_pair()
+b.scale = (2, 1, 1)
+b.location.x = -.5
+a.rotation_euler.z = .1
+child = make("Child", lambda bm: box(bm, (0, 0, 0), (1, 1, 1)), select=False)
+child.parent = b
+child.location = (1, .5, .2)
+child.rotation_euler = (.4, .1, .75)
+ctx.view_layer.update()
+world = child.matrix_world.copy()
+ms.merge_shells(ctx, [a, b])
+ctx.view_layer.update()
+assert child.parent == a and not child.select_get()
+assert max(abs(v) for row in (child.matrix_world - world) for v in row) < 1e-5
+print('PASS rotated child keeps its full world matrix under the merged object', flush=True)
+
+for shared_collection in (False, True):
+    clear()
+    a, b = box_pair()
+    other = bpy.data.scenes.new('Other scene')
+    if shared_collection:
+        common = bpy.data.collections.new('Shared collection')
+        ctx.scene.collection.children.link(common)
+        other.collection.children.link(common)
+        common.objects.link(b)
+    else:
+        other.collection.objects.link(b)
+    original_data = b.data
+    ms.merge_shells(ctx, [a, b])
+    assert 'B' not in ctx.scene.objects and other.objects['B'] == b
+    assert b.data == original_data and len(b.data.polygons) == 6
+    if shared_collection:
+        assert common.objects['B'] == b
+    bpy.data.scenes.remove(other)
+print('PASS absorbed object survives in another scene, including a shared collection', flush=True)
+
+clear()
+# Both endpoints round into the same Cartesian bins, but their Euclidean gap exceeds the radius.
+u, v = Vector((1, -1, 0)), Vector((1, 1, -2))
+corners = [Vector(p) for p in (Vector(), u, u + v, v)]
+offset = Vector((.00004,) * 3)
+a = make("Diagonal A", lambda bm: quad(bm, [p - offset for p in corners]))
+b = make("Diagonal B", lambda bm: quad(bm, [p + offset for p in corners]), select=False)
+before = datablocks()
+expect_error(lambda: ms.merge_shells(ctx, [a, b]))
+assert datablocks() == before and len(a.data.polygons) == len(b.data.polygons) == 1
+print('PASS diagonal quads beyond the Euclidean weld radius both survive', flush=True)
+
+clear()
+a = make("Gap A", lambda bm: quad(bm, ((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0))))
+gap = 2 ** -21
+b = make("Gap B", lambda bm: quad(bm, ((1 + gap, 0, 0), (2, 0, 0), (2, 1, 0), (1 + gap, 1, 0))), select=False)
+before = datablocks()
+coordinates = [[tuple(v.co) for v in o.data.vertices] for o in (a, b)]
+expect_error(lambda: ms.merge_shells(ctx, [a, b], distance=0))
+assert datablocks() == before and [[tuple(v.co) for v in o.data.vertices] for o in (a, b)] == coordinates
+print('PASS zero weld distance refuses a sub-micron gap without consuming either object', flush=True)
+
+clear()
+corners = ((0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0))
+obj = make("Contact sheets", lambda bm: [quad(bm, corners), quad(bm, reversed(corners))])
+result, _ = run()
+assert result['faces_removed'] == 2 and not obj.data.polygons and not obj.data.vertices, result
+print('PASS both opposite coincident open quads removed', flush=True)
+
+# Check each dissolve delimiter independently. In particular, the UV boundary
+# can live on the second map alone.
+for boundary in ('UV', 'smooth', 'face ID'):
+    clear()
+    a, b = box_pair()
+    for obj, rhs in ((a, False), (b, True)):
+        if boundary == 'UV' and rhs:
+            for loop in obj.data.uv_layers['Second'].data:
+                loop.uv.x += 10
+        if boundary == 'smooth':
+            for f in obj.data.polygons:
+                f.use_smooth = rhs
+        if boundary == 'face ID':
+            attr = obj.data.attributes.new('panel_id', 'INT', 'FACE')
+            attr.data.foreach_set('value', [10 + rhs] * len(attr.data))
+    ms.merge_shells(ctx, [a, b], dissolve=True)
+    top = [f for f in a.data.polygons if f.normal.z > .99]
+    assert len(top) >= 2 and abs(sum(f.area for f in top) - 1.5) < 1e-5, boundary
+    if boundary == 'smooth':
+        assert {f.use_smooth for f in top} == {False, True}
+    if boundary == 'face ID':
+        assert {a.data.attributes['panel_id'].data[f.index].value for f in top} == {10, 11}
+    if boundary == 'UV':
+        values = [[a.data.uv_layers['Second'].data[i].uv.x for i in f.loop_indices] for f in top]
+        assert all(max(row) - min(row) <= 1.00001 for row in values) and max(map(max, values)) > 10
+print('PASS dissolve keeps secondary UV islands, smooth boundaries and face IDs', flush=True)
+
+clear()
+obj = frame_object()
+for name, domain in (('_uvw_merge_src', 'FACE'), ('_uvw_merge_edge', 'EDGE')):
+    attr = obj.data.attributes.new(name, 'INT', domain)
+    attr.data.foreach_set("value", [1] * len(attr.data))
+run(dissolve=True)
+assert {p.material_index for p in obj.data.polygons} == {0, 1, 2, 3}
+assert all(v.value == 1 for v in obj.data.attributes['_uvw_merge_src'].data)
+assert any(v.value == 1 for v in obj.data.attributes['_uvw_merge_edge'].data)
+print('PASS internal provenance and dissolve tags coexist with authored attributes', flush=True)
+
+clear()
+a, b = box_pair()
+a.data.attributes.new('id', 'FLOAT', 'POINT')
+attr = b.data.attributes.new('id', 'INT', 'FACE')
+attr.data.foreach_set('value', [7] * len(attr.data))
+before = datablocks()
+assert 'id' in expect_error(lambda: ms.merge_shells(ctx, [a, b]))
+assert datablocks() == before and len(a.data.polygons) == len(b.data.polygons) == 6
+assert all(v.value == 7 for v in b.data.attributes['id'].data)
+print('PASS conflicting attribute schemas refused before either mesh changes', flush=True)
+
+clear()
+a, b = box_pair()
+labels = {}
+for obj in (a, b):
+    for domain in ('POINT', 'EDGE', 'FACE'):
+        labels_attr = obj.data.attributes.new(domain + '_label', 'STRING', domain)
+        for item in labels_attr.data:
+            item.value = obj.name.encode()
+    attr = obj.data.attributes.new('part_label', 'STRING', 'CORNER')
+    for f in obj.data.polygons:
+        for v, i in zip(f.vertices, f.loop_indices):
+            label = f'{obj.name}-{f.index}-{i}'.encode()
+            attr.data[i].value = label
+            if (f.normal.x < -.9 and obj == a) or (f.normal.x > .9 and obj == b):
+                labels[tuple(obj.data.vertices[v].co)] = label
+ms.merge_shells(ctx, [a, b])
+strings = a.data.attributes['part_label'].data
+assert all(item.value for item in strings)
+for f in a.data.polygons:
+    owner = a.data.attributes['FACE_label'].data[f.index].value
+    assert all(strings[i].value.startswith(owner + b'-') for i in f.loop_indices)
+    if abs(f.normal.x) > .9:
+        expected = b'A' if f.normal.x < 0 else b'B'
+        assert owner == expected
+        for v, i in zip(f.vertices, f.loop_indices):
+            assert strings[i].value == labels[tuple(a.data.vertices[v].co)]
+            assert a.data.attributes['POINT_label'].data[v].value == expected
+            edge = a.data.loops[i].edge_index
+            assert a.data.attributes['EDGE_label'].data[edge].value == expected
+print('PASS string attributes on all four domains, including corners of original and cut faces', flush=True)
+
+clear()
+a, b = box_pair()
+b.select_set(True)
+with ctx.temp_override(area=view, region=topology.window_region(view)):
+    # Background Blender has no UI event loop recording the preceding edit.
+    bpy.ops.ed.undo_push(message='Original objects')
+    bpy.ops.object.mode_set(mode='EDIT')
+    bpy.ops.mesh.select_all(action='SELECT')
+    bm = bmesh.from_edit_mesh(a.data)
+    cap = next(f for f in bm.faces if f.normal.x < -.9)
+    bm.faces.active = cap
+    bm.select_history.clear()
+    bm.select_history.add(cap.verts[0])
+    bm.select_history.add(cap.edges[0])
+    bm.select_history.add(cap)
+    bmesh.update_edit_mesh(a.data)
+    bpy.ops.ed.undo_push(message='Before move')
+    bpy.ops.transform.translate(value=(0, 0, 2))
+    bpy.ops.ed.undo_push(message='Vertex move')
+    bm = bmesh.from_edit_mesh(a.data)
+    def selected_geometry(element):
+        if isinstance(element, bmesh.types.BMVert):
+            return tuple(element.co)
+        return frozenset(tuple(v.co) for v in element.verts)
+
+    history = [selected_geometry(e) for e in bm.select_history]
+    assert len(history) == 3
+    assert bpy.ops.uv_workbench.shelf_action('EXEC_DEFAULT', True, action='MERGE_SHELLS') == {'FINISHED'}
+    bm = bmesh.from_edit_mesh(ctx.object.data)
+    assert bm.faces.active and selected_geometry(bm.faces.active) == history[-1]
+    assert [selected_geometry(e) for e in bm.select_history] == history
+    assert len(ctx.objects_in_mode) == 1
+    for height in (2, 0):
+        assert bpy.ops.ed.undo() == {'FINISHED'}
+        assert {o.name for o in ctx.objects_in_mode} == {'A', 'B'}
+        for obj in ctx.objects_in_mode:
+            bm = bmesh.from_edit_mesh(obj.data)
+            assert len(bm.faces) == 6 and min(v.co.z for v in bm.verts) == height
+print('PASS shelf preserves active cap and selection history. First undo restores both meshes, second undoes the move',
+      flush=True)
+
 
 print('ALL MERGE SHELLS IMPL TESTS PASSED', flush=True)
