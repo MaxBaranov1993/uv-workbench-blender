@@ -11,7 +11,9 @@ sys.dont_write_bytecode = True
 
 import bmesh
 import bpy
+import numpy as np
 from mathutils import Matrix, Vector
+from mathutils.bvhtree import BVHTree
 from mathutils.geometry import intersect_point_line
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -813,7 +815,7 @@ offset = Vector((.00004,) * 3)
 a = make("Diagonal A", lambda bm: quad(bm, [p - offset for p in corners]))
 b = make("Diagonal B", lambda bm: quad(bm, [p + offset for p in corners]), select=False)
 before = datablocks()
-expect_error(lambda: ms.merge_shells(ctx, [a, b]))
+expect_error(lambda: ms.merge_shells(ctx, [a, b], distance=1e-4))
 assert datablocks() == before and len(a.data.polygons) == len(b.data.polygons) == 1
 print('PASS diagonal quads beyond the Euclidean weld radius both survive', flush=True)
 
@@ -956,4 +958,717 @@ print('PASS shelf preserves active cap and selection history. First undo restore
       flush=True)
 
 
+
+# Hairline gaps: exports often leave about 0.1 mm between parts that were meant to touch. The user's trim
+# (`output0.1122`, object scale 0.01, local coordinates near 5000) had a top block 0.0098 above two lower blocks
+# that are 0.00027 apart; the merge used to report "nothing to merge".
+clear()
+OFFSET = Vector((5211.65381, -63.15146, 1285.28418))
+GAP_TOP, GAP_SIDE = 0.0098876953125, 0.000270843505859375
+TRIM = (((0, 0, 20.27432 + GAP_TOP), (10.8623, 42.7773, 40.5587)),
+        ((0, 0, 0), (10.8623, 21.3886, 20.27432)),
+        ((0, 21.3886 + GAP_SIDE, 0), (10.8623, 42.7773, 20.27432)))
+
+
+def build_trim(bm):
+    for lo, hi in TRIM:
+        box(bm, OFFSET + Vector(lo), OFFSET + Vector(hi))
+
+
+trim = make("Trim", build_trim)
+trim.scale = (0.01, 0.01, 0.01)
+result, before = run()
+s = stats_of(trim.data)
+assert result["pieces_before"] == 3 and result["pieces_after"] == 1, result
+assert result["faces_removed"] > 0, result
+assert s["closed"] and s["pieces"] == 1, s
+whole = 10.8623 * 42.7773 * 40.5587
+assert abs(s["volume"] - whole) < whole * 1e-4, (s["volume"], whole)
+lo, hi = OFFSET, OFFSET + Vector((10.8623, 42.7773, 40.5587))
+for centre in tri_centres(trim.data):
+    assert on_box_surface(centre, lo, hi, tol=0.02), centre - OFFSET    # no contact face left inside
+no_leftovers(before)
+print('PASS hairline gaps between parts (0.1 mm at object scale 0.01, coordinates near 5000) are closed and merged',
+      flush=True)
+
+# The contact tolerance is 0.5 mm in the world: gaps within it are closed, wider ones are deliberate and stay
+# open, whatever the size of the parts (10 m boxes at scale 1, 10 cm boxes at scale 0.01).
+for gap, scale, merges in ((0.0004, 1, True), (0.0008, 1, False), (0.5, 1, False),
+                           (0.04, 0.01, True), (0.08, 0.01, False)):
+    clear()
+    pair = make("Gap", lambda bm: (box(bm, (0, 0, 0), (10, 10, 10)), box(bm, (0, 0, 10 + gap), (10, 10, 20))))
+    pair.scale = (scale,) * 3
+    faces = len(pair.data.polygons)
+    if merges:
+        result, _ = run()
+        s = stats_of(pair.data)
+        assert result["pieces_after"] == 1 and s["closed"] and abs(s["volume"] - 2000) < 0.5, (gap, result, s)
+    else:
+        expect_error(lambda: ms.merge_shells(ctx))
+        assert len(pair.data.polygons) == faces
+print('PASS world tolerance: 0.4 mm gaps closed at scale 1 and 0.01, 0.8 mm and wider gaps left open', flush=True)
+
+# A thin plate next to a big block: one rule whatever the thickness. A 0.8 mm plate 0.3 mm above the block
+# touches it (partly: it covers a quarter of the top); 1 mm above, it stays apart.
+clear()
+plate = make("Plate", lambda bm: (box(bm, (0, 0, 0), (100, 100, 100)), box(bm, (0, 0, 100.0003), (50, 50, 100.0011))))
+result, _ = run()
+s = stats_of(plate.data)
+assert result["pieces_after"] == 1 and s["closed"] and s["pieces"] == 1, (result, s)
+assert abs(s["area"] - (60000 + 4 * 50 * 0.0011)) < 1e-3, s
+tree = BVHTree.FromPolygons([v.co for v in plate.data.vertices], [p.vertices for p in plate.data.polygons])
+for xy in ((25, 25), (1, 49), (49, 1), (75, 75)):
+    start, hits = Vector((*xy, 99)), []
+    while (hit := tree.ray_cast(start, Vector((0, 0, 1)), 2)[0]) is not None:
+        hits.append(round(hit.z, 4))
+        start = hit + Vector((0, 0, 1e-5))
+    assert hits == ([100.0011] if max(xy) < 50 else [100.0]), (xy, hits)     # no contact face left inside
+clear()
+plate = make("Plate", lambda bm: (box(bm, (0, 0, 0), (100, 100, 100)), box(bm, (0, 0, 100.001), (50, 50, 100.0018))))
+faces = len(plate.data.polygons)
+expect_error(lambda: ms.merge_shells(ctx))
+assert len(plate.data.polygons) == faces
+print('PASS a thin plate within the tolerance is merged (partial contact), 1 mm above it is left alone', flush=True)
+
+
+# GPT review of the gap closing: each failing input from the review.
+def merged_volume(build, expect_merge=True):
+    clear()
+    obj = make("Review", build)
+    faces = len(obj.data.polygons)
+    if not expect_merge:
+        expect_error(lambda: ms.merge_shells(ctx))
+        assert len(obj.data.polygons) == faces
+        return None, stats_of(obj.data)
+    result, _ = run()
+    return result, stats_of(obj.data)
+
+
+# Overlapping solids keep their exterior (no snap inside an overlap).
+_, s = merged_volume(lambda bm: (box(bm, (0, 0, 0), (1, 1, 1)), box(bm, (1 / 1024, 0, 0), (1 + 1 / 1024, 1, 1))))
+assert s["closed"] and abs(s["volume"] - (1 + 1 / 1024)) < 1e-6, s
+
+# A thin rotated plate above a block: both its faces must not collapse onto the block.
+def rotated_plate(bm):
+    box(bm, (-10, -10, -10), (10, 10, 0))
+    box(bm, (-5, -5, 0.005), (5, 5, 0.006))
+    bmesh.ops.rotate(bm, verts=bm.verts, cent=(0, 0, 0), matrix=Matrix.Rotation(0.785398, 3, 'Y'))
+_, s = merged_volume(rotated_plate, expect_merge=False)
+assert s["pieces"] == 2
+
+# A cap over two touching cubes: no wedge, regardless of input order.
+for flip in (False, True):
+    def cap(bm, flip=flip):
+        lows = [((0, 0, 0), (1, 1, 1)), ((1, 0, 0), (2, 1, 1))]
+        for lo, hi in (lows[::-1] if flip else lows):
+            box(bm, lo, hi)
+        box(bm, (0, 0, 1.0004), (2, 1, 2))
+    _, s = merged_volume(cap)
+    assert s["closed"] and s["pieces"] == 1 and abs(s["volume"] - 4.0) < 0.003, (flip, s)
+    for centre in tri_centres(bpy.data.objects["Review"].data):
+        assert not (0.01 < centre.z < 1.99 and 0.01 < centre.x < 1.99 and 0.01 < centre.y < 0.99), centre
+
+# Lower tops at 0.9995 and 0.998 under a cap at 1: no vertex moves farther than the limit.
+def uneven(bm):
+    box(bm, (0, 0, 0), (1, 1, 0.9995))
+    box(bm, (1, 0, 0), (2, 1, 0.998))
+    box(bm, (0, 0, 1), (2, 1, 2))
+before_cos = None
+clear()
+obj = make("Uneven", uneven)
+before_cos = sorted(tuple(v.co) for v in obj.data.vertices)
+try:
+    ms.merge_shells(ctx)
+except ValueError:
+    pass
+for v in obj.data.vertices:
+    nearest = min((Vector(c) - v.co).length for c in before_cos)
+    assert nearest <= 0.0021, (tuple(v.co), nearest)
+
+# A gap below the weld distance closes too.
+_, s = merged_volume(lambda bm: (box(bm, (0, 0, 0), (1, 1, 1)), box(bm, (0, 0, 1.00005), (1, 1, 2))))
+assert s["closed"] and s["pieces"] == 1, s
+
+# Partial face contact stays face contact: the whole bottom comes down flat, not just the corners over the block.
+# (Exactly touching solids with only partial face overlap are not merged by the Boolean solvers yet.)
+bm = bmesh.new()
+box(bm, (0, 0, 0), (1, 1, 1))
+box(bm, (0.5, 0, 1.001), (1.5, 1, 2))
+assert ms.close_gaps([(p, ms.is_closed(p)) for p in ms.separate_shells(bm)], 0.002) == 4
+assert sorted({round(v.co.z, 6) for v in bm.verts}) == [0, 1, 2]
+bm.free()
+
+# The tolerance follows the object's scale: the same 0.3 mm world gap merges in local units of 1 m and 1 cm.
+for k in (1, 100):
+    clear()
+    obj = make("Units", lambda bm, k=k: (box(bm, (0, 0, 0), (10 * k, 10 * k, 2 * k)),
+                                         box(bm, (3 * k, 3 * k, (2 + 0.0003) * k), (7 * k, 7 * k, 14 * k))))
+    obj.scale = (1 / k,) * 3
+    run()
+    s = stats_of(obj.data)
+    assert s["closed"] and s["pieces"] == 1, (k, s)
+
+# Corner-only proximity is not contact: nothing moves.
+merged_volume(lambda bm: (box(bm, (0, 0, 0), (1, 1, 1)), box(bm, (1.0009,) * 3, (2.0009,) * 3)), expect_merge=False)
+print('PASS gap closing: overlap kept, thin plate safe, no wedge in either order, no double move, tiny gap, '
+      'partial contact, unit independent, corner proximity ignored', flush=True)
+
+
+# Selection history survives the gap closing (keys follow the moved vertices); string corners use moved positions.
+clear()
+obj = make("History", lambda bm: (box(bm, (0, 0, 0), (4, 4, 1)), box(bm, (0, 0, 1.0004), (1, 1, 2))))
+labels = obj.data.attributes.new("label", 'STRING', 'CORNER')
+for loop in obj.data.loops:
+    co = obj.data.vertices[loop.vertex_index].co
+    labels.data[loop.index].value = f"{co.x:.0f},{co.y:.0f},{co.z:.4f}".encode()
+with ctx.temp_override(area=view, region=topology.window_region(view)):
+    bpy.ops.object.mode_set(mode='EDIT')
+    bm = bmesh.from_edit_mesh(obj.data)
+    corner = next(v for v in bm.verts if (v.co - Vector((1, 1, 1.0004))).length < 1e-6)
+    edge = next(e for e in corner.link_edges if all(abs(w.co.z - 1.0004) > 1e-6 or w is corner for w in e.verts))
+    bm.select_history.clear()
+    bm.select_history.add(corner)
+    bm.select_history.add(edge)
+    bmesh.update_edit_mesh(obj.data)
+    ms.merge_shells(ctx)
+    bm = bmesh.from_edit_mesh(obj.data)
+    history = list(bm.select_history)
+    assert len(history) == 2, history
+    assert (history[0].co - Vector((1, 1, 1))).length < 1e-6, history[0].co
+    bpy.ops.object.mode_set(mode='OBJECT')
+for loop in obj.data.loops:
+    co = obj.data.vertices[loop.vertex_index].co
+    value = obj.data.attributes["label"].data[loop.index].value.decode()
+    if value.endswith(",1.0004"):       # a corner of the moved block keeps its own label
+        assert value == f"{co.x:.0f},{co.y:.0f},1.0004", (tuple(co), value)
+print('PASS selection history and string corners follow vertices moved to close a gap', flush=True)
+
+
+# Second GPT review of the gap closing.
+def solids_of(build):
+    bm = bmesh.new()
+    build(bm)
+    return bm, [(p, ms.is_closed(p)) for p in ms.separate_shells(bm)]
+
+
+def interior_hits(mesh, xy, lo_z, hi_z):
+    """Surfaces crossed by a vertical ray strictly between lo_z and hi_z."""
+    bm = bmesh.new()
+    bm.from_mesh(mesh)
+    tree = BVHTree.FromBMesh(bm)
+    hits, start = [], Vector((*xy, lo_z))
+    while True:
+        hit, _, _, gap = tree.ray_cast(start, Vector((0, 0, 1)), hi_z - start.z)
+        if hit is None:
+            break
+        hits.append(hit.z)
+        start = hit + Vector((0, 0, 1e-4))
+    bm.free()
+    return hits
+
+
+# An uneven underside (one corner 0.0003 higher, as in exported trims) leaves no hairline inside.
+clear()
+def noisy_trim(bm):
+    build_trim(bm)
+    for v in bm.verts:
+        if (v.co - (OFFSET + Vector((10.8623, 42.7773, 20.27432 + GAP_TOP)))).length < 1e-3:
+            v.co.z += 0.0003
+noisy = make("Noisy", noisy_trim)
+noisy.scale = (0.01, 0.01, 0.01)       # like the real trim: the 0.0099 gap is 0.1 mm in the world
+result, _ = run()
+assert result["pieces_after"] == 1 and stats_of(noisy.data)["closed"], result
+hits = interior_hits(noisy.data, (OFFSET.x + 7.1, OFFSET.y + 23.3), OFFSET.z + 1, OFFSET.z + 40)
+assert hits == [], [h - OFFSET.z for h in hits]
+
+# A concave solid does not fold through itself: its floor (z=1) runs under an overhang 0.0005 above it, and a
+# larger solid sits 0.001 above the exposed end of the floor.
+c_bm = bmesh.new()
+profile = c_bm.faces.new([c_bm.verts.new((x, 0, z)) for x, z in
+                          ((0, 0), (3, 0), (3, 1), (0.5, 1), (0.5, 1.0005), (2, 1.0005), (2, 2), (0, 2))])
+extruded = bmesh.ops.extrude_face_region(c_bm, geom=[profile])
+bmesh.ops.translate(c_bm, verts=[g for g in extruded['geom'] if isinstance(g, bmesh.types.BMVert)], vec=(0, 1, 0))
+bmesh.ops.recalc_face_normals(c_bm, faces=c_bm.faces)
+box(c_bm, (2, 0, 1.001), (3, 1, 10))
+pieces = [(p, ms.is_closed(p)) for p in ms.separate_shells(c_bm)]
+assert all(closed for _, closed in pieces)
+floor = [v for v in c_bm.verts if abs(v.co.z - 1) < 1e-9]
+assert len(floor) == 4
+ms.close_gaps(pieces, 0.002)
+assert all(abs(v.co.z - 1) < 1e-9 for v in floor), [tuple(v.co) for v in floor]
+c_bm.free()
+
+# Already penetrating contact is left to the Boolean: no vertex moves inward.
+for sign in (1, -1):
+    bm, pieces = solids_of(lambda bm: (box(bm, (0, 0, 0), (1, 1, 1)), box(bm, (0, 0, 1), (1, 1, 2))))
+    for v in bm.verts:
+        if abs(v.co.z - 1) < 1e-9 and v.co.z < 1.5 and any(f.normal.z > .9 for f in v.link_faces):
+            v.co.z = 1 + sign * (0.0005 if v.co.x < .5 else -0.0005)
+    pieces = [(p, ms.is_closed(p)) for p in ms.separate_shells(bm)]
+    assert ms.close_gaps(pieces, 0.002) == 0
+    bm.free()
+
+# Supports of different heights under one cap: the same outcome in either input order.
+outcomes = set()
+for flip in (False, True):
+    def spans(bm, flip=flip):
+        lows = [((0, 0, 0), (1, 1, 1)), ((2, 0, 0), (3, 1, 1.00024414))]
+        for lo, hi in (lows[::-1] if flip else lows):
+            box(bm, lo, hi)
+        box(bm, (0, 0, 1.00036621), (3, 1, 1.25))
+    bm, pieces = solids_of(spans)
+    ms.close_gaps(pieces, 0.002)
+    outcomes.add(tuple(sorted(round(v.co.z, 7) for v in bm.verts)))
+    bm.free()
+assert len(outcomes) == 1, outcomes
+
+# A tiny bevel keeps both of its corners.
+def bevelled(bm):
+    box(bm, (5120 - 1, -1, -1), (5120 + 2, 2, 0))
+    box(bm, (5120, 0, 0.001), (5121, 1, 1))
+    corner = [e for e in bm.edges if all(abs(v.co.x - 5121) < 1e-6 and abs(v.co.y - 1) < 1e-6 for v in e.verts)]
+    bmesh.ops.bevel(bm, geom=corner, offset=0.001, segments=1, affect='EDGES')
+bm, pieces = solids_of(bevelled)
+ms.close_gaps(pieces, 0.002)
+assert all(len({tuple(v.co) for v in f.verts}) == len(f.verts) for f in bm.faces)
+bm.free()
+
+# The weld distance and float slack do not override a thin plate's limit; unrelated far solids change nothing.
+bm, pieces = solids_of(lambda bm: (box(bm, (0, 0, 0), (1, 1, 1)), box(bm, (0, 0, 1.00015), (1, 1, 1.01015))))
+assert ms.close_gaps(pieces, 1e-4) == 0
+bm.free()
+for far in (False, True):
+    bm, pieces = solids_of(lambda bm, far=far: (box(bm, (0, 0, 0), (1, 1, 1)), box(bm, (0, 0, 1.003), (1, 1, 2)),
+                                                far and box(bm, (10000, 0, 0), (10001, 1, 1))))
+    assert ms.close_gaps(pieces, 1e-4) == 0, far
+    bm.free()
+
+# Thickness of a thin rotated disc comes from its caps, not from a sample of its 512 sides.
+bm = bmesh.new()
+bmesh.ops.create_cone(bm, cap_ends=True, segments=512, radius1=1, radius2=1, depth=0.02,
+                      matrix=Matrix.Rotation(0.4, 4, 'Y'))
+assert abs(ms.solid_thickness(list(bm.faces)) - 0.02) < 1e-4, ms.solid_thickness(list(bm.faces))
+bm.free()
+
+# Splitting the follower face into many strips does not change the decision, and dense contacts stay fast.
+for cuts in (0, 63):
+    bm, pieces = solids_of(lambda bm, cuts=cuts: (box(bm, (5120, 0, 0), (5121, 1, 1), cuts=cuts),
+                                                  box(bm, (5120, 0, 1.001), (5121, 1, 2), cuts=cuts)))
+    if cuts:
+        bmesh.ops.triangulate(bm, faces=bm.faces)
+        pieces = [(p, ms.is_closed(p)) for p in ms.separate_shells(bm)]
+    start = time.perf_counter()
+    moved = ms.close_gaps(pieces, 1e-4)
+    took = time.perf_counter() - start
+    assert moved == (cuts + 2) ** 2 and took < 3, (cuts, moved, took)
+    bm.free()
+print('PASS gap closing, second review: uneven underside, concave fold, penetration, support order, bevel, '
+      'thin plate, far solid, disc thickness, tessellation, dense contact', flush=True)
+
+
+
+# --- scale-aware tolerance: 0.5 mm in the world, through the largest scale, never below float32 resolution
+mesh = bpy.data.meshes.new("Tolerance")
+mesh.from_pydata([(0, 0, 0), (1, 0, 0), (0, 1, 0)], [], [(0, 1, 2)])
+rotation = Matrix.Rotation(1.2, 4, 'X')
+for scale, expected in (((1, 1, 1), 0.0005), ((0.01,) * 3, 0.05), ((0.01, 0.02, 0.01), 0.025), ((-0.01, 0.01, 0.01), 0.05)):
+    matrix = rotation @ Matrix.Diagonal((*scale, 1))
+    assert abs(ms.local_tolerance(matrix, mesh) - expected) < expected * 1e-6, (scale, ms.local_tolerance(matrix, mesh))
+far = bpy.data.meshes.new("Far")
+far.from_pydata([(6107.5, 0, 0), (6108.5, 0, 0), (6107.5, 1, 0)], [], [(0, 1, 2)])
+step = float(np.spacing(np.float32(6108.5)))                       # 2**-11: one float32 step near 6000
+assert ms.local_tolerance(Matrix.Identity(4), far, 1e-6) == 4 * step       # float floor: 4 steps, no more
+assert ms.local_tolerance(Matrix.Identity(4), far) == 4 * step             # 0.0005 is below the floor out there
+bpy.data.meshes.remove(mesh)
+bpy.data.meshes.remove(far)
+print('PASS local tolerance: world 0.5 mm through the largest (also negative) scale, 4 float32 steps far out', flush=True)
+
+
+# --- the user's beam (output0.1122): open pieces resting on and beside each other, 0.1 mm gaps at scale 0.01,
+# coordinates near 5000. The top and right pieces are exports with a missing end cap.
+W, D, H = 10.8623, 42.7773, 20.27432
+SEAM, MID, END = OFFSET.z + H, OFFSET.y + D / 2, OFFSET.x + W
+
+
+def build_open_beam(bm, top_gap=GAP_TOP, side_gap=GAP_SIDE, shift=0.0):
+    pieces = (((0, 0, H + top_gap), (W, D, 2 * H + top_gap), True),
+              ((shift, 0, 0), (W + shift, D / 2, H), False),
+              ((shift, D / 2 + side_gap, 0), (W + shift, D, H), True))
+    for lo, hi, missing_cap in pieces:
+        faces = box(bm, OFFSET + Vector(lo), OFFSET + Vector(hi))
+        if missing_cap:
+            bm.faces.remove(next(f for f in faces if f.normal.x > .5))
+
+
+def beam_object(name, **kwargs):
+    obj = make(name, lambda bm: build_open_beam(bm, **kwargs))
+    obj.scale = (0.01,) * 3
+    obj.rotation_euler.x = 1.5707963
+    return obj
+
+
+def contact_leftovers(mesh, lo_x=OFFSET.x, hi_x=END, margin=0.05):
+    """Triangle centres on the two contact planes, away from the outside."""
+    left = []
+    for centre in tri_centres(mesh):
+        inner_x = lo_x + margin < centre.x < hi_x - margin
+        if inner_x and abs(centre.z - SEAM) < margin and OFFSET.y + margin < centre.y < OFFSET.y + D - margin:
+            left.append(centre)
+        if inner_x and abs(centre.y - MID) < margin and OFFSET.z + margin < centre.z < SEAM - margin:
+            left.append(centre)
+    return left
+
+
+def world_bounds(obj):
+    points = [obj.matrix_world @ v.co for v in obj.data.vertices]
+    return [min(p[i] for p in points) for i in range(3)] + [max(p[i] for p in points) for i in range(3)]
+
+
+clear()
+beam = beam_object("Open beam")
+ctx.view_layer.update()
+bounds_before = world_bounds(beam)
+result, before = run()
+s = stats_of(beam.data)
+assert result["pieces_before"] == 3 and result["pieces_after"] == 1 and s["pieces"] == 1, (result, s)
+assert not contact_leftovers(beam.data), contact_leftovers(beam.data)[:3]
+bm = bmesh.new()
+bm.from_mesh(beam.data)
+assert not [e for e in bm.edges if len(e.link_faces) > 2], "non-manifold edges"
+border = [e for e in bm.edges if e.is_boundary]
+assert border and all(abs(v.co.x - END) < 0.01 for e in border for v in e.verts), "a border away from the missing caps"
+bm.free()
+whole = 2 * (W * D + D * 2 * H + W * 2 * H)
+missing = D * H + D / 2 * H         # the end caps the export lacks: they stay open
+band = 2 * (W + D) * GAP_TOP        # the 0.0099 gap may stay on the outer walls where the weld picks the top
+assert whole - missing - 0.01 < s["area"] < whole - missing + band + 0.01, (s["area"], whole - missing)
+assert max(abs(a - b) for a, b in zip(bounds_before, world_bounds(beam))) < 1e-6
+no_leftovers(before)
+print('PASS open beam pieces (missing end caps) at scale 0.01: contact faces removed, one shell, only the missing '
+      'caps open, world bounds unchanged', flush=True)
+
+# The same beam with every piece closed and the lower pair shifted half a width: partial contact, two exposed
+# wings, which the solvers alone leave in place.
+clear()
+
+
+def closed_wings(bm):
+    for lo, hi in (((0, 0, H + GAP_TOP), (W, D, 2 * H + GAP_TOP)), ((W / 2, 0, 0), (1.5 * W, D / 2, H)),
+                   ((W / 2, D / 2 + GAP_SIDE, 0), (1.5 * W, D, H))):
+        box(bm, OFFSET + Vector(lo), OFFSET + Vector(hi))
+
+
+wings = make("Wings", closed_wings)
+wings.scale = (0.01,) * 3
+result, _ = run()
+s = stats_of(wings.data)
+assert result["pieces_after"] == 1 and s["closed"] and s["pieces"] == 1, (result, s)
+assert not contact_leftovers(wings.data, OFFSET.x + W / 2, END), contact_leftovers(wings.data, OFFSET.x + W / 2, END)[:3]
+for x in (OFFSET.x + W / 4, OFFSET.x + W * 1.25):     # each wing keeps its exposed face
+    for y in (OFFSET.y + D / 4, OFFSET.y + 3 * D / 4):
+        hits = interior_hits(wings.data, (x, y), OFFSET.z - 1, OFFSET.z + 2 * H + 1)
+        assert len(hits) == 2 and any(abs(h - SEAM) < 0.05 for h in hits), (x, y, [h - SEAM for h in hits])
+print('PASS closed pieces in partial contact (two exposed wings) become one closed shell', flush=True)
+
+# Pieces genuinely apart (2 mm in the world, 0.2 local) are left alone, open or closed.
+for name in ("Apart open", "Apart closed"):
+    clear()
+    obj = make(name, lambda bm: build_open_beam(bm, top_gap=0.2, side_gap=0.2) if "open" in name else
+               [box(bm, OFFSET + Vector(lo), OFFSET + Vector(hi)) for lo, hi in
+                (((0, 0, H + 0.2), (W, D, 2 * H)), ((0, 0, 0), (W, D / 2, H)), ((0, D / 2 + 0.2, 0), (W, D, H)))])
+    obj.scale = (0.01,) * 3
+    coordinates = [tuple(v.co) for v in obj.data.vertices]
+    expect_error(lambda: ms.merge_shells(ctx))
+    assert [tuple(v.co) for v in obj.data.vertices] == coordinates
+print('PASS pieces 2 mm apart are left unchanged (open and closed)', flush=True)
+
+# A sheet lying face down on a solid is not a contact (it has no inside): the solid keeps its face.
+clear()
+make("Decal down", lambda bm: [box(bm, (0, 0, 0), (1, 1, 1)),
+                               quad(bm, ((.2, .2, 1.0002), (.2, .8, 1.0002), (.8, .8, 1.0002), (.8, .2, 1.0002)))])
+try:
+    ms.merge_shells(ctx)
+except ValueError:
+    pass
+hits = interior_hits(ctx.object.data, (.5, .5), -1, 2)
+assert any(abs(h - 1) < 1e-6 for h in hits), hits
+print('PASS a face-down sheet on a solid does not open the solid', flush=True)
+
+# Closed pieces that both touch and cross each other are left to the Boolean (crossing detected).
+bm = bmesh.new()
+box(bm, (0, 0, 0), (2, 2, 1))
+box(bm, (0, 0, 1), (1, 1, 2))
+box(bm, (1.5, 1.5, 0.5), (3, 3, 1.5))
+pieces = [(p, ms.is_closed(p)) for p in ms.separate_shells(bm)]
+trees = [(ms.surface_tree(p)[0], p) for p, _ in pieces]
+assert not ms.crosses(trees[0], trees[1], 1e-4) and ms.crosses(trees[0], trees[2], 1e-4)
+bm.free()
+print('PASS touching solids are not crossing, penetrating ones are', flush=True)
+
+
+# --- the real asset, when available (not part of the repository)
+REAL = Path('/Users/max/.bb/thread-storage/thr_ngqcv2hgeq/work/model/beam_fixture.blend')
+if not REAL.exists():
+    print(f'SKIP real beam fixture: {REAL} is missing', flush=True)
+else:
+    clear()
+    with bpy.data.libraries.load(str(REAL), link=False) as (source, loaded):
+        loaded.objects = ["output0.1122"]
+    real = loaded.objects[0]
+    ctx.collection.objects.link(real)
+    for other in ctx.selected_objects:
+        other.select_set(False)
+    real.select_set(True)
+    ctx.view_layer.objects.active = real
+    ctx.view_layer.update()
+    bounds_before = world_bounds(real)
+    faces_before = len(real.data.polygons)
+    result = ms.merge_shells(ctx)
+    assert result["pieces_before"] == 6 and result["pieces_after"] == 2, result
+    bm = bmesh.new()
+    bm.from_mesh(real.data)
+    assert not [e for e in bm.edges if len(e.link_faces) > 2], "non-manifold edges"
+    for piece in ms.components(bm):
+        lo, hi = ms.bounds(piece)
+        for f in piece:     # no face left on either contact plane inside the assembly
+            c = f.calc_center_median()
+            assert not (abs(c.z - 1305.563) < 0.05 and lo.y + 0.05 < c.y < hi.y - 0.05), tuple(c)
+            assert not (abs(c.y + 41.763) < 0.05 and lo.z + 0.05 < c.z < hi.z - 0.05), tuple(c)
+        if lo.x > 6000:     # the assembly built from closed pieces is one closed shell
+            assert ms.is_closed(piece), "closed assembly not closed"
+        else:               # the other one lacks an end cap in the input: only that stays open
+            border = {e for f in piece for e in f.edges if e.is_boundary}
+            assert border and all(abs(v.co.x - hi.x) < 0.01 for e in border for v in e.verts)
+    bm.free()
+    assert max(abs(a - b) for a, b in zip(bounds_before, world_bounds(real))) < 1e-6
+    print(f'PASS real beam output0.1122: {faces_before} faces in 6 pieces -> {len(real.data.polygons)} faces in 2 '
+          f'shells, contact faces gone, closed assembly closed, world bounds unchanged', flush=True)
+
+
+
+# --- independent review (Fable): only faces facing EACH OTHER are contact
+def two_materials(obj):
+    for i in range(2):
+        obj.data.materials.append(bpy.data.materials.new(f"{obj.name}_m{i}"))
+    return obj
+
+
+def faces_of_material(mesh, index):
+    return [p for p in mesh.polygons if p.material_index == index]
+
+
+def unchanged_or_kept(build, check):
+    """Run the merge; a refusal must leave the mesh as it was, a result must pass `check`."""
+    clear()
+    obj = two_materials(make("Review", build))
+    coordinates = sorted(tuple(v.co) for v in obj.data.vertices)
+    try:
+        ms.merge_shells(ctx)
+    except ValueError:
+        assert sorted(tuple(v.co) for v in obj.data.vertices) == coordinates
+    check(obj.data)
+    return obj
+
+
+def wall(bm):
+    for f in box(bm, (0, 0, 0), (4, 0.2, 3)):
+        f.material_index = 0
+
+
+# 1. A decal: same facing as the wall face it covers (whole face), another material, 0.2 mm and 0.0 mm in front.
+for gap in (0.0002, 0.0):
+    def decal_on_wall(bm, gap=gap):
+        wall(bm)
+        quad(bm, [(0, -gap, 0), (4, -gap, 0), (4, -gap, 3), (0, -gap, 3)], material=1)
+
+    def decal_kept(mesh, gap=gap):
+        decal = faces_of_material(mesh, 1)
+        assert decal and abs(sum(p.area for p in decal) - 12) < 1e-6, (gap, [p.area for p in decal])
+        assert all(p.normal.y < -.99 for p in decal)
+        assert abs(sum(p.area for p in faces_of_material(mesh, 0)) - 2 * (0.8 + 12 + 0.6)) < 1e-6
+    unchanged_or_kept(decal_on_wall, decal_kept)
+print('PASS a same-facing decal of another material is kept on a wall (0.2 mm and 0.0 mm in front)', flush=True)
+
+
+# 2. A 0.3 mm deep 1 x 1 m tray open towards the wall, touching it or 0.2 mm off it: all five faces stay.
+for gap in (0.0, 0.0002):
+    def tray(bm, gap=gap):
+        wall(bm)
+        faces = box(bm, (1, -0.0003 - gap, 1), (2, -gap, 2), material=1)
+        bm.faces.remove(next(f for f in faces if f.normal.y > .5))
+
+    def tray_kept(mesh, gap=gap):
+        parts = faces_of_material(mesh, 1)
+        assert abs(sum(p.area for p in parts) - (1 + 4 * 0.0003)) < 1e-6, (gap, [p.area for p in parts])
+        assert any(p.normal.y < -.99 and abs(p.area - 1) < 1e-6 for p in parts), gap
+        assert not [e for e in mesh.edges if not any(e.key[0] in p.vertices and e.key[1] in p.vertices
+                                                     for p in mesh.polygons)], "wire edges"
+    unchanged_or_kept(tray, tray_kept)
+print('PASS a thin tray open towards a wall keeps all its faces (touching and 0.2 mm off)', flush=True)
+
+
+# 3. Two single-sided planes 0.3 mm apart, facing away from each other (a double-sided card): unchanged.
+for materials in ((0, 1), (0, 0)):
+    clear()
+    card = two_materials(make("Card", lambda bm: [
+        quad(bm, [(0, 0, 0), (1, 0, 0), (1, 0, 1), (0, 0, 1)], material=materials[0]),
+        quad(bm, [(0, 0.0003, 0), (0, 0.0003, 1), (1, 0.0003, 1), (1, 0.0003, 0)], material=materials[1])]))
+    assert card.data.polygons[0].normal.y < -.99 and card.data.polygons[1].normal.y > .99
+    expect_error(lambda: ms.merge_shells(ctx))
+    assert len(card.data.polygons) == 2
+print('PASS two planes facing away from each other 0.3 mm apart are left alone', flush=True)
+
+
+# 4. A 0.3 mm panel between two walls, sticking out 0.5 m: each wall touches the panel, not the other wall.
+for width in (1, 0.4):
+    clear()
+    panel = two_materials(make("Sandwich", lambda bm: [
+        box(bm, (0, -1, 0), (2, 0, 2)), box(bm, (1 - width / 2, 0, 0.5), (1 + width / 2, 0.0003, 2.5), material=1),
+        box(bm, (0, 0.0003, 0), (2, 1.0003, 2))]))
+    result, _ = run()
+    s = stats_of(panel.data)
+    assert s["closed"] and s["pieces"] == 1 and s["volume"] > 0, (width, s)
+    assert abs(s["volume"] - (8 + width * 0.0003 * 2)) < 1e-6, (width, s["volume"])
+    assert not [e for e in panel.data.edges if not any(e.key[0] in p.vertices and e.key[1] in p.vertices
+                                                       for p in panel.data.polygons)], "wire edges"
+    flange = sum(p.area for p in faces_of_material(panel.data, 1) if p.center.z > 2 and abs(p.normal.y) > .99)
+    assert abs(flange - 2 * width * 0.5) < 1e-6, (width, flange)    # the part sticking out keeps both sides
+    for y in (-0.5, 0.5):        # the walls keep their own outside, nothing inside
+        hits = interior_hits(panel.data, (1, y), -1, 3)
+        assert len(hits) == 2 and abs(hits[0]) < 1e-6 and abs(hits[1] - 2) < 1e-6, (y, hits)
+print('PASS a thin panel between two walls: one closed shell, outward, the protruding flange kept', flush=True)
+
+
+# 5. Open pieces whose caps cannot be filled (freed slots) next to two capped open boxes: the faces added by the
+#    union are found by identity, not position (the review crashed with "BMFace has been removed" on the real
+#    scene); with the real scene: 60 objects selected around the beam.
+clear()
+
+
+def perforated(bm):
+    # Faces deleted by the contact step first leave free slots that the union's new faces can take.
+    for z in (0, 1):
+        box(bm, (-10, -10, z), (-8, -8, z + 1), cuts=2)
+    for lo, hi in (((0, 0, 0), (2, 2, 2)), ((1, 1, 0), (3, 3, 2))):
+        faces = box(bm, lo, hi)
+        bm.faces.remove(next(f for f in faces if f.normal.z > .5))
+    for x in (10, 11):      # two open boxes missing two faces: a bent hole that cannot be capped
+        faces = box(bm, (x, 0, 0), (x + 2, 2, 2))
+        for f in [f for f in faces if f.normal.z > .5 or f.normal.x > .5]:
+            bm.faces.remove(f)
+
+
+make("Perforated", perforated)
+result, _ = run()
+assert result["pieces_before"] == 6, result
+lo, hi = (0, 0, 0), (3, 3, 2)
+for centre in tri_centres(ctx.object.data):      # no cap of the union left over the openings
+    assert not (abs(centre.z - 2) < 1e-6 and inside(Vector((centre.x, centre.y, 1)), lo, hi)), centre
+SCENE = Path('/Users/max/.bb/thread-storage/thr_ngqcv2hgeq/work/model/bigtrim_copy.blend')
+if not SCENE.exists():
+    print(f'SKIP 60 real objects: {SCENE} is missing', flush=True)
+else:
+    clear()
+    with bpy.data.libraries.load(str(SCENE), link=False) as (source, loaded):
+        loaded.objects = list(source.objects)
+    meshes = [o for o in loaded.objects if o is not None and o.type == 'MESH']
+    for o in meshes:
+        ctx.collection.objects.link(o)
+    ctx.view_layer.update()
+    anchor = next(o for o in meshes if o.name == "output0.1122")
+
+    def centre(o):
+        return sum((o.matrix_world @ Vector(c) for c in o.bound_box), Vector()) / 8
+
+    chosen = sorted(meshes, key=lambda o: (centre(o) - centre(anchor)).length)[:60]
+    for o in ctx.selected_objects:
+        o.select_set(False)
+    for o in chosen:
+        o.select_set(True)
+    ctx.view_layer.objects.active = anchor
+    start = time.perf_counter()
+    result = ms.merge_shells(ctx)
+    took = time.perf_counter() - start
+    assert result["pieces_before"] >= 60 and anchor.data.validate() is False and took < 5, (result, took)
+    print(f'PASS 60 real objects around the beam combined and merged in {took:.2f} s: {result}', flush=True)
+print('PASS faces added by the open-volume union are found by identity', flush=True)
+
+
+# 6. Far from the origin the float floor only covers float noise: walls 0.7 mm apart at 500 m, 1.5 mm at
+#    2000 m, 3 mm at 5000 m stay apart; 0.4 mm at 500 m is still closed.
+for far, gap, merges in ((500, 0.0007, False), (2000, 0.0015, False), (5000, 0.003, False), (500, 0.0004, True)):
+    clear()
+    obj = make("Far", lambda bm: (box(bm, (far, 0, 0), (far + 1, 1, 1)), box(bm, (far, 0, 1 + gap), (far + 1, 1, 2))))
+    if merges:
+        result, _ = run()
+        assert result["pieces_after"] == 1, (far, gap, result)
+    else:
+        expect_error(lambda: ms.merge_shells(ctx))
+        assert len(obj.data.polygons) == 12, (far, gap)
+print('PASS far from the origin: 0.7 / 1.5 / 3 mm gaps at 500 / 2000 / 5000 m stay, 0.4 mm closes', flush=True)
+
+
+# 7. A two-sided card folded along a shared edge (coincident opposite quads, the free corners 0.1 mm apart, as
+#    in output0.899 / output0.907): both sides stay; next to stacked boxes too (output0.748).
+def folded_card(bm, at=Vector()):
+    a, b = bm.verts.new(at + Vector((0, 0, 0))), bm.verts.new(at + Vector((1, 0, 0)))
+    c, d = bm.verts.new(at + Vector((1, 0, 1))), bm.verts.new(at + Vector((0, 0, 1)))
+    e, f = bm.verts.new(at + Vector((1, 0.0001, 1))), bm.verts.new(at + Vector((0, 0.0001, 1)))
+    bm.faces.new((a, b, c, d))
+    bm.faces.new((b, a, f, e))
+
+
+clear()
+card = make("Folded card", folded_card)
+expect_error(lambda: ms.merge_shells(ctx))
+assert len(card.data.polygons) == 2
+clear()
+stack = make("Card and stack", lambda bm: [box(bm, (0, 0, 0), (1, 1, 1)), box(bm, (0, 0, 1), (1, 1, 2)),
+                                           folded_card(bm, Vector((3, 0, 0)))])
+result, _ = run()
+s = stats_of(stack.data)
+assert result["faces_removed"] == 2 and s["faces"] == 12 and s["pieces"] == 2, (result, s)
+print('PASS a folded two-sided card keeps both sides, alone and next to merged boxes', flush=True)
+
+
+# --- final verification (GPT)
+# 1. A thin tray open towards a wall, rim touching it, the wall's material: its back is 0.3 mm in front of the
+#    wall (a surface of its own, not a duplicate of the wall): all five faces stay.
+clear()
+tray_obj = make("Shared tray", lambda bm: [wall(bm), bm.faces.remove(next(
+    f for f in box(bm, (1, -0.0003, 1), (2, 0, 2)) if f.normal.y > .5))])
+before = sorted(tuple(v.co) for v in tray_obj.data.vertices)
+try:
+    ms.merge_shells(ctx)
+except ValueError:
+    assert sorted(tuple(v.co) for v in tray_obj.data.vertices) == before
+assert any(abs(p.area - 1) < 1e-6 and p.normal.y < -.99 and p.center.y < -0.0002 for p in tray_obj.data.polygons)
+assert abs(sum(p.area for p in tray_obj.data.polygons) - (2 * (0.8 + 12 + 0.6) + 1 + 4 * 0.0003)) < 1e-6
+print('PASS a tray of the wall material touching the wall keeps its back and sides', flush=True)
+
+# 2. Decals touching a wall (exactly coplanar, another material) in one mesh: nothing to merge, every time, and
+#    no weld is counted for coincident vertices that stay separate.
+for corners in (((0, 0), (4, 3)), ((1, 1), (2, 2))):
+    clear()
+    (x0, z0), (x1, z1) = corners
+    decal_obj = two_materials(make("Touching decal", lambda bm: [
+        wall(bm), quad(bm, [(x0, 0, z0), (x1, 0, z0), (x1, 0, z1), (x0, 0, z1)], material=1)]))
+    state = lambda: (sorted(tuple(v.co) for v in decal_obj.data.vertices), len(decal_obj.data.edges),
+                     len(decal_obj.data.polygons))
+    first = state()
+    for call in range(3):
+        expect_error(lambda: ms.merge_shells(ctx))
+        assert state() == first, (corners, call)
+bm = bmesh.new()
+box(bm, (0, 0, 0), (1, 1, 1))
+quad(bm, ((0, 0, 1), (1, 0, 1), (1, 1, 1), (0, 1, 1)))
+probe = bpy.data.meshes.new("Coincident")
+bm.to_mesh(probe)
+assert ms.count_welded(probe, bm, {}, 1e-4) == 0          # 4 coincident corners, all still separate
+bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=1e-4)
+assert ms.count_welded(probe, bm, {}, 1e-4) == 4          # now really merged
+bm.free()
+bpy.data.meshes.remove(probe)
+print('PASS touching decals: nothing to merge on every call, mesh unchanged, welds counted only when real',
+      flush=True)
 print('ALL MERGE SHELLS IMPL TESTS PASSED', flush=True)
