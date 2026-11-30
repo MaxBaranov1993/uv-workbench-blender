@@ -737,6 +737,13 @@ def shelf(g, kind, label=None):
             g.line([(x, 17), (x + 10, 14)], BLUE, 1.6)
         for y in (14, 19):
             g.line([(14, y), (18, y)], PAPER, 2)
+    elif kind == "merge_shells":
+        # Two wall pieces that overlapped, now one shell: the dashed inner faces are gone, the corner is welded.
+        g.poly([(3, 6), (12, 6), (12, 19), (29, 19), (29, 28), (3, 28)], FILL, BLUE, 1.9)
+        for x0, x1 in ((4.5, 7.5), (9, 11)):
+            g.line([(x0, 19), (x1, 19)], RED, 1.4)
+        g.line([(12, 21), (12, 26.5)], RED, 1.4)
+        g.dot(12, 19, 2.7, AMBER, INK)
     elif kind == "reset":
         g.curve((24, 13), [(27, 3, 17, 3), (12, 3, 9, 8)], BLUE, 2.5)
         g.poly([(6, 4), (6, 12), (14, 10)], AMBER, None)
@@ -845,7 +852,8 @@ GROUPS = [
     ]),
     ("Modeling shelf", [
         ("shelf_"+kind, shelf, kind, label) for kind, label in (
-            ("history", "Hist"), ("non_deform", "NH"), ("invert", "Inve"), ("same_geometry", None), ("reset", "RT"),
+            ("history", "Hist"), ("non_deform", "NH"), ("invert", "Inve"), ("same_geometry", None),
+            ("merge_shells", None), ("reset", "RT"),
             ("freeze", "FT"), ("bake_pivot", "BP"), ("center", None), ("face_normals", None),
             ("contiguous", None), ("perimeter", None))
     ]),

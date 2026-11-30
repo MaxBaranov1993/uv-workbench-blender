@@ -20,6 +20,9 @@ BUTTONS = (
     ('INVERT', "Invert Selection", "Invert the current object, mesh or UV selection", 'SELECT_SUBTRACT'),
     ('SAME_GEOMETRY', "Select Same Geometry",
      "Select visible meshes or connected pieces matching the active sample's base shape, size and topology", 'DUPLICATE'),
+    ('MERGE_SHELLS', "Merge Shells",
+     "Delete the faces where pieces of the selected meshes overlap or touch and weld them into one clean shell "
+     "(several selected meshes are combined first)", 'AUTOMERGE_ON'),
     ('RESET', "Reset Transformations", "Reset location, rotation and scale of selected objects", 'LOOP_BACK'),
     ('FREEZE', "Freeze Transformations", "Apply location, rotation and scale to selected objects", 'TRANSFORM_ORIGINS'),
     ('CENTER', "Center Pivot", "Move the origin to the center of the selected object's bounding box", 'PIVOT_BOUNDBOX'),
@@ -369,6 +372,11 @@ def operate(context, action):
         if context.mode == 'EDIT_MESH':
             return same_geometry.select_pieces(context)
         return same_geometry.select_objects(context)
+    if action == 'MERGE_SHELLS':
+        from .merge_shells import merge_shells
+        stats = merge_shells(context)
+        return (f"Merged {stats['pieces_before']} pieces into {stats['pieces_after']} · removed "
+                f"{stats['faces_removed']} faces · welded {stats['verts_welded']} vertices")
     if action in {'CONTIGUOUS', 'PERIMETER'}:
         if context.mode != 'EDIT_MESH':
             raise ValueError("Select components in Edit Mode")

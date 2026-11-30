@@ -430,6 +430,7 @@ def object_tools(context):
         poly("Triangulate", 'TRIANGULATE'), poly("Quadrangulate", 'QUADRANGULATE'), poly("Reduce", 'DECIMATE'),
         poly("Remesh", 'REMESH'), poly("Retopologize", 'RETOPOLOGY'), DIVIDER,
         model("Separate", 'SEPARATE'), model("Combine", 'COMBINE'),
+        Item("Merge Shells (remove inner faces, weld)", c('uv_workbench.shelf_action', action='MERGE_SHELLS')),
         sub("Booleans", Menu(linear=[
             Item("Union", c('uv_workbench.model', action='BOOLEAN', operation='UNION')),
             Item("Difference (A - B)", c('uv_workbench.model', action='BOOLEAN', operation='DIFFERENCE')),

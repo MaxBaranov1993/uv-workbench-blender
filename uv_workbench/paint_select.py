@@ -1,8 +1,8 @@
 """Maya drag (paint) selection: hold Tab and click-drag over components.
 
 Maya 2026: "Click-drag components to paint a selection (Tab)". While Tab is held the selection style
-is Drag: a plain stroke starts a new selection, Shift adds, Ctrl removes. A short Tab tap with no stroke
-keeps Blender's Tab (toggle Edit Mode), so nothing is lost.
+is Drag: a plain stroke starts a new selection, Shift flips each component once per stroke, Ctrl removes,
+and Ctrl+Shift adds. A short Tab tap with no stroke toggles Blender's Edit Mode.
 Painting uses Blender's own circle select along the stroke (C code, respects occlusion and X-Ray).
 """
 
@@ -58,7 +58,7 @@ def radius_px(context):
 
 
 class UVW_OT_paint_select(bpy.types.Operator):
-    """Hold Tab and drag to paint a selection (Maya Drag select). Shift adds, Ctrl removes.
+    """Hold Tab and drag to paint a selection (Maya Drag select). Shift toggles, Ctrl removes, Ctrl+Shift adds.
     A short tap toggles Edit Mode like Blender"""
     bl_idname = "uv_workbench.paint_select"
     bl_label = "Paint Select (Tab)"
@@ -108,7 +108,7 @@ class UVW_OT_paint_select(bpy.types.Operator):
         gpu.state.depth_test_set('NONE')
         gpu.state.blend_set('ALPHA')
         shader.bind()
-        color = (1.0, .45, .35, .9) if self.stroke == 'SUB' else (.55, .83, 1.0, .9)
+        color = {'SUB': (1.0, .45, .35, .9), 'TOGGLE': (.85, .6, 1.0, .9)}.get(self.stroke, (.55, .83, 1.0, .9))
         shader.uniform_float("color", color)
         batch_for_shader(shader, 'LINE_STRIP', {'pos': ring}).draw(shader)
         gpu.state.blend_set('NONE')
@@ -119,8 +119,57 @@ class UVW_OT_paint_select(bpy.types.Operator):
         if self.uv:
             return self.uv_paint(context, point, mode)
         with context.temp_override(area=self.area, region=self.region):
+            if mode != 'TOGGLE':
+                bpy.ops.view3d.select_circle(x=int(point.x), y=int(point.y), radius=radius_px(context),
+                                             wait_for_input=False, mode=mode)
+                return
+            # Toggle: find what the brush covers with Blender's own circle select on an empty selection, then
+            # write "selected before the stroke XOR touched in this stroke" (each component flips once).
+            if context.mode == 'EDIT_MESH':
+                bpy.ops.mesh.select_all(action='DESELECT')
+            else:
+                bpy.ops.object.select_all(action='DESELECT')
             bpy.ops.view3d.select_circle(x=int(point.x), y=int(point.y), radius=radius_px(context),
-                                         wait_for_input=False, mode=mode)
+                                         wait_for_input=False, mode='ADD')
+            self.toggle_write(context)
+
+    def selection_state(self, context):
+        """Selected components of the current select mode (per mesh), or the selected objects."""
+        if context.mode != 'EDIT_MESH':
+            return {None: {o.name for o in context.selected_objects}}
+        vert, edge, _face = context.tool_settings.mesh_select_mode
+        state = {}
+        for obj in context.objects_in_mode_unique_data:
+            bm = bmesh.from_edit_mesh(obj.data)
+            seq = bm.verts if vert else bm.edges if edge else bm.faces
+            seq.index_update()
+            state[obj.name] = {e.index for e in seq if e.select}
+        return state
+
+    def toggle_write(self, context):
+        touched = self.selection_state(context)
+        for key, items in touched.items():
+            self.touched.setdefault(key, set()).update(items)
+        if context.mode != 'EDIT_MESH':
+            wanted = self.prior_state.get(None, set()) ^ self.touched.get(None, set())
+            for obj in context.view_layer.objects:
+                if obj.visible_get():
+                    obj.select_set(obj.name in wanted)
+            return
+        vert, edge, _face = context.tool_settings.mesh_select_mode
+        for obj in context.objects_in_mode_unique_data:
+            bm = bmesh.from_edit_mesh(obj.data)
+            seq = bm.verts if vert else bm.edges if edge else bm.faces
+            seq.index_update()
+            wanted = self.prior_state.get(obj.name, set()) ^ self.touched.get(obj.name, set())
+            for elem in (bm.verts, bm.edges, bm.faces):
+                for e in elem:
+                    e.select = False
+            for e in seq:
+                if e.index in wanted and not e.hide:
+                    e.select_set(True)
+            bm.select_flush_mode()
+            bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
 
     def uv_paint(self, context, point, mode):
         # uv.select_circle crashes Blender 5.3 when called from a script, so the UV Editor brush uses the
@@ -133,31 +182,47 @@ class UVW_OT_paint_select(bpy.types.Operator):
         constraint = context.scene.uv_workbench.selection_constraint
         for _, mesh, item in hit_items(self.cache, self.uv_mode, point, radius_px(context), constraint, all_hits=True):
             self.painted[mesh].add(item)
+
+    def write_uv_selection(self, mode):
         for mesh in self.uv_data:
             prior = self.prior[mesh]
-            mesh.write_selection(self.uv_mode, prior - self.painted[mesh] if mode == 'SUB'
-                                 else prior | self.painted[mesh])
+            painted = self.painted[mesh]
+            if mode == 'TOGGLE':
+                selection = prior ^ painted
+            elif mode == 'SUB':
+                selection = prior - painted
+            else:
+                selection = prior | painted
+            mesh.write_selection(self.uv_mode, selection)
 
     def paint_to(self, context, point):
-        mode = 'SUB' if self.stroke == 'SUB' else 'ADD'
+        mode = self.stroke if self.stroke in {'SUB', 'TOGGLE'} else 'ADD'
         step = max(2.0, radius_px(context) * .5)
         start = self.last if self.last is not None else point
         count = max(1, int((point - start).length / step))
         for i in range(1, count + 1):
             self.circle(context, start.lerp(point, i / count), mode)
+        if self.uv and self.cache is not None:
+            self.write_uv_selection(mode)
         self.last = point.copy()
 
     def begin_stroke(self, context, event):
         self.stroked = True
-        self.stroke = 'SUB' if event.ctrl else 'ADD' if event.shift else 'SET'
+        # Maya selection modifiers: Shift toggles, Ctrl removes, Ctrl+Shift adds.
+        self.stroke = ('ADD' if event.shift else 'SUB') if event.ctrl else 'TOGGLE' if event.shift else 'SET'
         self.shell_before = None
-        if not self.uv and context.mode == 'EDIT_MESH' and viewport_shells.enabled(context) and self.stroke == 'SUB':
+        self.touched = {}
+        if not self.uv and self.stroke == 'TOGGLE':
+            self.prior_state = self.selection_state(context)
+        if (not self.uv and context.mode == 'EDIT_MESH' and viewport_shells.enabled(context)
+                and self.stroke in {'SUB', 'TOGGLE'}):
             self.shell_before = {
                 obj.name: {f.index for f in bmesh.from_edit_mesh(obj.data).faces if f.select}
                 for obj in viewport_shells.editable(context)}
         if self.uv:
             with context.temp_override(area=self.area, region=self.region):
-                large = visible_faces(context) > NATIVE_FACE_LIMIT
+                # The native click operator cannot track which UV items already flipped during the stroke.
+                large = self.stroke != 'TOGGLE' and visible_faces(context) > NATIVE_FACE_LIMIT
                 if self.stroke == 'SET':
                     bpy.ops.uv.select_all(action='DESELECT')
                 self.uv_mode = selection_mode(context)
@@ -167,9 +232,7 @@ class UVW_OT_paint_select(bpy.types.Operator):
                 self.painted = defaultdict(set)
         elif self.stroke == 'SET':
             with context.temp_override(area=self.area, region=self.region):
-                if self.uv:
-                    bpy.ops.uv.select_all(action='DESELECT')
-                elif context.mode == 'EDIT_MESH':
+                if context.mode == 'EDIT_MESH':
                     bpy.ops.mesh.select_all(action='DESELECT')
                 else:
                     bpy.ops.object.select_all(action='DESELECT')
@@ -184,6 +247,8 @@ class UVW_OT_paint_select(bpy.types.Operator):
 
     def whole_shells(self, context):
         """In UV Shell mode a stroke picks or drops whole UV islands, like Maya."""
+        if self.stroke == 'TOGGLE':
+            return self.toggle_shells(context)
         if self.stroke != 'SUB':
             with context.temp_override(area=self.area, region=self.region):
                 bpy.ops.mesh.select_linked(delimit={'UV'})
@@ -205,6 +270,30 @@ class UVW_OT_paint_select(bpy.types.Operator):
             for island in dropped:
                 for face in island:
                     face.select_set(False)
+            viewport_shells.commit(obj, bm)
+
+    def toggle_shells(self, context):
+        """Shift stroke in UV Shell mode: every island the brush touched flips as a whole."""
+        for obj in viewport_shells.editable(context):
+            bm = bmesh.from_edit_mesh(obj.data)
+            layer = bm.loops.layers.uv.active
+            if layer is None:
+                continue
+            bm.faces.ensure_lookup_table()
+            before = (self.shell_before or {}).get(obj.name, set())
+            touched = self.touched.get(obj.name, set())
+            seen = set()
+            for index in touched:
+                if index >= len(bm.faces):
+                    continue
+                face = bm.faces[index]
+                if face in seen:
+                    continue
+                island = viewport_shells.island_faces(face, layer)
+                seen |= island
+                was = all(f.index in before for f in island)
+                for f in island:
+                    f.select_set(not was)
             viewport_shells.commit(obj, bm)
 
     # -- events -------------------------------------------------------------
@@ -266,6 +355,6 @@ def register_keymaps(config, items):
     """Tab in Edit Mode, Object Mode and the UV Editor (a tap still toggles Edit Mode in the 3D View)."""
     for name, space in (("Mesh", 'EMPTY'), ("Object Mode", 'EMPTY'), ("UV Editor", 'EMPTY')):
         keymap = config.keymaps.new(name=name, space_type=space)
-        for modifiers in ({}, {"shift": True}, {"ctrl": True}):
+        for modifiers in ({}, {"shift": True}, {"ctrl": True}, {"ctrl": True, "shift": True}):
             item = keymap.keymap_items.new("uv_workbench.paint_select", 'TAB', 'PRESS', head=True, **modifiers)
             items.append((keymap, item))

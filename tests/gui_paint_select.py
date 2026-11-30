@@ -87,9 +87,27 @@ def steps():
                          selected_faces())), .05
     yield from stroke(STATE['a0'], STATE['a1'], shift=True)
     yield (lambda: STATE.__setitem__('both', selected_faces())), .05
-    yield (lambda: check("Shift adds", STATE['both'] > STATE['row'], STATE['both'])), .05
+    yield (lambda: check("Shift adds what was not selected", STATE['both'] > STATE['row'], STATE['both'])), .05
+    yield (lambda: STATE.__setitem__('only_b', STATE['both'] - STATE['row'])), .01
+    yield from stroke(STATE['a0'], STATE['a1'], shift=True)
+    yield (lambda: check("Shift again removes what was selected (Maya toggle)",
+                         selected_faces() == STATE['both'] - STATE['row'], (selected_faces(), STATE['both'], STATE['row']))), .05
+    yield from stroke(STATE['a0'], STATE['a1'], ctrl=True, shift=True)
+    yield (lambda: check("Ctrl+Shift adds", selected_faces() == STATE['both'], (selected_faces(), STATE['both']))), .05
+    yield from stroke(STATE['a0'], STATE['a1'], ctrl=True, shift=True)
+    yield (lambda: check("Ctrl+Shift over selected faces keeps them", selected_faces() == STATE['both'],
+                         selected_faces())), .05
     yield from stroke(STATE['b0'], STATE['b1'], ctrl=True)
     yield (lambda: check("Ctrl removes", 0 < selected_faces() < STATE['both'], selected_faces())), .05
+    yield (lambda: STATE.__setitem__('pre_bf', selected_faces())), .01
+    yield from back_and_forth()
+    # Row a is selected now: a Shift stroke there and back drops it once (it does not flip back on the way back),
+    # and a second stroke brings it back.
+    yield (lambda: check("going back and forth in one Shift stroke flips each face once",
+                         selected_faces() == 0, (selected_faces(), STATE['pre_bf']))), .05
+    yield from back_and_forth()
+    yield (lambda: check("the next Shift stroke flips them back", selected_faces() == STATE['pre_bf'],
+                         (selected_faces(), STATE['pre_bf']))), .05
     yield (lambda: ev('TAB', 'PRESS', STATE['a0'])), .05
     yield (lambda: ev('TAB', 'RELEASE', STATE['a0'])), .4
     yield (lambda: check("Tab tap leaves Edit Mode like Blender", bpy.context.mode == 'OBJECT', bpy.context.mode)), .05
@@ -109,6 +127,10 @@ def steps():
     yield (lambda: check("UV Shell mode selects whole islands", selected_faces() == 144, selected_faces())), .05
     yield from stroke(STATE['b0'], STATE['b1'], ctrl=True)
     yield (lambda: check("UV Shell mode Ctrl drops whole islands", selected_faces() == 0, selected_faces())), .05
+    yield from stroke(STATE['a0'], STATE['a1'], shift=True)
+    yield (lambda: check("Shift adds an entire UV shell", selected_faces() == 144, selected_faces())), .05
+    yield from stroke(STATE['b0'], STATE['b1'], shift=True)
+    yield (lambda: check("Shift removes an entire UV shell", selected_faces() == 0, selected_faces())), .05
     # UV Editor
     yield uv_editor, .5
     yield uv_points, .4
@@ -117,7 +139,21 @@ def steps():
     yield from stroke(STATE['u0'], STATE['u1'])
     yield uv_debug, .05
     yield (lambda: check("Tab+drag in the UV Editor", 0 < uv_selected() < 144, uv_selected())), .05
+    yield from stroke(STATE['u0'], STATE['u1'], shift=True)
+    yield (lambda: check("Shift toggles in the UV Editor too", uv_selected() == 0, uv_selected())), .05
     yield finish, .1
+
+
+def back_and_forth():
+    """Within one Tab hold the brush goes over the same row twice: each face flips once."""
+    p0, p1 = STATE['a0'], STATE['a1']
+    yield (lambda: ev('MOUSEMOVE', 'NOTHING', p0)), .05
+    yield (lambda: ev('TAB', 'PRESS', p0, shift=True)), .15
+    yield (lambda: ev('LEFTMOUSE', 'PRESS', p0, shift=True)), .1
+    for t in (.25, .5, .75, 1.0, .75, .5, .25, 0.0):
+        yield (lambda t=t: ev('MOUSEMOVE', 'NOTHING', p0.lerp(p1, t), shift=True)), .05
+    yield (lambda: ev('LEFTMOUSE', 'RELEASE', p0, shift=True)), .1
+    yield (lambda: ev('TAB', 'RELEASE', p0, shift=True)), .3
 
 
 def shell_mode():

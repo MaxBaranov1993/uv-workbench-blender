@@ -36,6 +36,8 @@
 
 Кнопки идут в порядке полки Maya P62 Assets. **Delete History** запекает результат модификаторов выделенных мешей (в Edit Mode — мешей в режиме редактирования) с подтверждением; модификаторы, скрытые во вьюпорте, тоже запекаются с их viewport-настройками. **Non-Deformer History** для выделенных мешей применяет поддерживаемые modeling-модификаторы от начала стека до первого деформера или неподдерживаемого модификатора. **Invert Selection** учитывает активный редактор. **Reset**, **Freeze** и **Center Pivot** используют команды Blender для сброса, применения трансформаций и установки origin в центр габаритов. Reset работает с любыми объектами (включая Empty); Freeze и Center Pivot обрабатывают поддерживаемые типы и сообщают, какие объекты пропущены.
 
+**Merge Shells** (рядом с Select Same Geometry, а также Shift+ПКМ → Merge Shells) превращает куски одного меша — стены, балки, рамы, заходящие друг в друга или стыкующиеся гранями, — в одну чистую оболочку: удаляет части граней внутри других кусков, грани в местах стыка спина к спине и точные дубли, режет оставшиеся грани по линиям пересечения и сваривает совпадающие вершины. Если выделено несколько мешей, они сначала объединяются в активный, как Combine. Работает в Object Mode и в Edit Mode (обрабатывается весь меш), сохраняет UV, материалы, сглаживание, швы и острые рёбра. Модификаторы не применяются. Меш с shape keys кнопка не трогает, а если сливать нечего — сообщает об этом и ничего не меняет.
+
 **Select Same Geometry** рядом с **Invert Selection** выделяет видимые копии по образцу. В Object Mode выделите один меш. В Edit Mode выделите вершину, ребро или грань детали, и поиск охватит связные детали в редактируемых мешах. Кнопка заменяет выделение найденными совпадениями и показывает их число. Совпадение определяется по форме, размеру и топологии исходного меша, в том числе у повёрнутых и перемещённых копий с другими именами или порядком вершин. Материалы, UV и результат модификаторов при сравнении игнорируются.
 
 **Bake Pivot** использует позицию и ориентацию 3D Cursor, сохраняя мировые координаты геометрии и дочерних объектов. Неподходящие объекты пропускаются с сообщением. **Set to Face** задаёт нормали выделенным углам. **Contiguous Edges** расширяет выделение от выбранных рёбер, а **To Edge Perimeter** выбирает граничные рёбра. Обе команды работают в Blender и выбирают те же рёбра, что Maya.
@@ -202,6 +204,8 @@ Shift-клик по кнопке открывает настройки кома�
 
 ### Выделение
 
+В профиле **Maya Hybrid** удерживайте **Tab** и ведите ЛКМ по модели или UV. **Shift** переключает выделение каждого затронутого элемента один раз за мазок, **Ctrl** снимает, **Ctrl+Shift** добавляет.
+
 | Клавиша | Действие |
 | --- | --- |
 | Shift + клик | Добавить в UV Editor, переключить в 3D |
@@ -333,6 +337,8 @@ Blender --background --factory-startup --python-exit-code 1 --python tests/test_
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_maya_extras.py
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_cut_loops.py
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_cut_path.py
+Blender --background --factory-startup --python-exit-code 1 --python tests/test_merge_shells.py
+Blender --background --factory-startup --python-exit-code 1 --python tests/test_merge_shells_impl.py
 # Compares the projections with Autodesk Maya when it is installed; without Maya only checks Blender's results.
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_projection_parity.py
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_all_actions.py
