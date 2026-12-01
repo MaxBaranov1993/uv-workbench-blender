@@ -3,7 +3,7 @@
 **Рабочий процесс Maya 2026 + RizomUV внутри Blender 5.3** — UV Toolkit, радиальные marking menus, верхняя полка Workbench, Multi-Cut, Merge Shells, UV-группы для трим-шитов, выделение насквозь, пивот по клавише **D** и гибридные горячие клавиши.
 
 ![Blender 5.3+](https://img.shields.io/badge/Blender-5.3%2B-orange)
-![Version 1.14.2](https://img.shields.io/badge/version-1.14.2-blue)
+![Version 1.14.3](https://img.shields.io/badge/version-1.14.3-blue)
 ![Workflow Maya + RizomUV](https://img.shields.io/badge/workflow-Maya%202026%20%2B%20RizomUV-00a896)
 ![Tests](https://img.shields.io/badge/tests-23%20headless%20%2B%2014%20GUI-brightgreen)
 
@@ -247,10 +247,12 @@
 | **Fill** | Шелл растягивается на всю площадь региона (ровная полоса на трим) |
 | **Trim Height** | Горизонтальный трим: занимает высоту региона с сохранением пропорций и может выходить по U на тайлинг |
 | **Trim Width** | То же для вертикального трима по ширине |
-| **Pack** | Упаковывает несколько шеллов рядом внутри региона (ячейка атласа) |
+| **Pack** | Упаковывает несколько шеллов рядом внутри региона без нахлёстов (ячейка атласа) |
+| **Stack** | Складывает шеллы ровно друг на друга в якоре региона с единой texel density и без выхода за границы |
+| **Layout X / Y / XY** | Раскладывает шеллы с частичным наложением вдоль X (U), Y (V) или по сетке XY строго внутри региона (с сохранением texel density) — соседние модульные стены получают разные участки текстуры (`Anti-Repeat` / `Sequential`, настраиваемые `Scale` и `Step`) |
 | **Move Only** | Переносит шеллы в регион без изменения масштаба (сохраняет texel density) |
 
-Дополнительно доступны **Auto Orient** (выпрямление и поворот на 90° для лучшей посадки), **Margin** и **Place on** (привязка к углу, стороне или центру региона). Быстрый вызов из marking menu: **`ПКМ → UV Groups ▸`** в UV Editor и **`Shift+ПКМ → UV Groups ▸`** в 3D-виде (клик по имени группы сразу запускает `Unfold to Group`).
+Дополнительно доступны **Auto Orient** (выпрямление и поворот на 90° для лучшей посадки), **Margin** и **Place on** (привязка к углу, стороне или центру региона). Быстрый вызов **Unfold → Group** вынесен прямо в панель **UV Workbench → Unfold** (с выбором активной группы) и в `Shift+ПКМ → Unfold`, а **Stack / Layout X / Y / XY** — в панель **UV Groups**, `Shift+ПКМ → Layout` и `ПКМ → UV Groups ▸`.
 
 ### Инструменты развёртки и выделения RizomUV
 

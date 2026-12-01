@@ -890,7 +890,12 @@ def uv_groups_menu(context):
                   if in_uv else [])
     return Menu(linear=[command_item(f"→ {group.name}", 'UNFOLD', index) for index, group in enumerate(groups)] + [
         DIVIDER, command_item("Auto Group (Best Proportions)", 'AUTO'),
-        sub("Fit Without Unfolding", listed('FIT')), sub("Assign Without Moving", listed('ASSIGN')),
+        sub("Fit Without Unfolding", listed('FIT')),
+        sub("Stack in Group", listed('STACK')),
+        sub("Layout X in Group (Overlap)", listed('SPREAD_U')),
+        sub("Layout Y in Group (Overlap)", listed('SPREAD_V')),
+        sub("Layout XY in Group (Overlap)", listed('SPREAD_UV')),
+        sub("Assign Without Moving", listed('ASSIGN')),
         sub("Select Shells of", listed('SELECT')), DIVIDER,
         command_item("Lay Out All Groups", 'PACK_ALL'), command_item("Remove from Groups", 'UNASSIGN')] + edit_items)
 
@@ -930,17 +935,46 @@ def rotate_menu():
     return Menu({'E': uv("Rotate Clockwise", 'ROTATE', -1), 'W': uv("Rotate Counterclockwise", 'ROTATE', 1)})
 
 
-def layout_menu():
-    return Menu({'SW': uv("Layout UV", 'LAYOUT'), 'W': uv("Layout Along U", 'LAYOUT_ALONG', settings={'layout_axis': 'U'}),
-                 'NW': uv("Layout Along V", 'LAYOUT_ALONG', settings={'layout_axis': 'V'})})
+def layout_menu(context=None):
+    radial = {'SW': uv("Layout UV", 'LAYOUT'), 'W': uv("Layout Along U", 'LAYOUT_ALONG', settings={'layout_axis': 'U'}),
+              'NW': uv("Layout Along V", 'LAYOUT_ALONG', settings={'layout_axis': 'V'})}
+    linear = []
+    groups = context.scene.uv_workbench.uv_groups if context and getattr(context.scene, "uv_workbench", None) else ()
+    if len(groups):
+        idx = max(0, min(context.scene.uv_workbench.uv_group_index, len(groups) - 1))
+        name = groups[idx].name
+        def g_item(label, action):
+            return Item(label, in_uv_editor(lambda c: call('uv_workbench.uv_group', action=action, group=idx)))
+        radial['S'] = g_item(f"Stack in {name}", 'STACK')
+        radial['E'] = g_item(f"Layout X ({name})", 'SPREAD_U')
+        radial['N'] = g_item(f"Layout Y ({name})", 'SPREAD_V')
+        radial['NE'] = g_item(f"Layout XY ({name})", 'SPREAD_UV')
+        linear = [
+            Item("Lay Out All Groups", in_uv_editor(lambda c: call('uv_workbench.uv_group', action='PACK_ALL'))),
+        ]
+    return Menu(radial, linear)
 
 
-def unfold_menu():
-    return Menu({'W': uv("Unfold", 'UNFOLD'), 'NW': uv("Unfold Along U", 'UNFOLD_ALONG', settings={'unfold_axis': 'U'}),
-                 'SW': uv("Unfold Along V", 'UNFOLD_ALONG', settings={'unfold_axis': 'V'})},
-                [uv("Rectify", 'RECTIFY'), uv("Straighten Edges and Unfold", 'STRAIGHTEN_UNFOLD'),
-                 uv("Straighten Horizontal and Unfold", 'STRAIGHTEN_UNFOLD', 1),
-                 uv("Straighten Vertical and Unfold", 'STRAIGHTEN_UNFOLD', 2)])
+def unfold_menu(context=None):
+    radial = {'W': uv("Unfold", 'UNFOLD'), 'NW': uv("Unfold Along U", 'UNFOLD_ALONG', settings={'unfold_axis': 'U'}),
+              'SW': uv("Unfold Along V", 'UNFOLD_ALONG', settings={'unfold_axis': 'V'})}
+    linear = [uv("Rectify", 'RECTIFY'), uv("Straighten Edges and Unfold", 'STRAIGHTEN_UNFOLD'),
+              uv("Straighten Horizontal and Unfold", 'STRAIGHTEN_UNFOLD', 1),
+              uv("Straighten Vertical and Unfold", 'STRAIGHTEN_UNFOLD', 2)]
+    groups = context.scene.uv_workbench.uv_groups if context and getattr(context.scene, "uv_workbench", None) else ()
+    if len(groups):
+        idx = max(0, min(context.scene.uv_workbench.uv_group_index, len(groups) - 1))
+        active = groups[idx]
+        radial['N'] = Item(f"Unfold → {active.name}",
+                           in_uv_editor(lambda c: call('uv_workbench.uv_group', action='UNFOLD', group=idx)))
+        if len(groups) > 1:
+            linear.append(DIVIDER)
+            linear.append(sub("Unfold to Group", Menu(linear=[
+                Item(f"→ {g.name}", in_uv_editor(
+                    (lambda i: lambda c: call('uv_workbench.uv_group', action='UNFOLD', group=i))(i)))
+                for i, g in enumerate(groups)
+            ])))
+    return Menu(radial, linear)
 
 
 def mapping_uv():
@@ -959,8 +993,8 @@ def uv_tools(context):
                                                 'NE': uv("Straighten Border", 'STRAIGHTEN_BORDER'),
                                                 'NW': uv("Straighten Shell", 'STRAIGHTEN_SHELL')})),
                   'E': uv("Optimize", 'OPTIMIZE'), 'SE': sub("Align UVs", align_menu(False)),
-                  'S': sub("Rotate UVs", rotate_menu()), 'SW': sub("Layout", layout_menu()),
-                  'W': sub("Unfold", unfold_menu()), 'NW': uv("Normalize", 'NORMALIZE')}
+                  'S': sub("Rotate UVs", rotate_menu()), 'SW': sub("Layout", layout_menu(context)),
+                  'W': sub("Unfold", unfold_menu(context)), 'NW': uv("Normalize", 'NORMALIZE')}
         linear = [uv("Distribute", 'DISTRIBUTE'), uv("Flip", 'FLIP'), uv("Map UV Border", 'MAP_BORDER'),
                   uv("Symmetrize", 'SYMMETRIZE'),
                   uv("Unitize", 'UNITIZE'), DIVIDER, uv("Auto Seams", 'AUTO_SEAMS'), DIVIDER,
@@ -972,8 +1006,8 @@ def uv_tools(context):
         radial = {'N': sub("Mapping", mapping_uv()),
                   'NE': uv("Flip Along V", 'FLIP', settings={'flip_u': False, 'flip_v': True}, option=False),
                   'E': uv("Optimize", 'OPTIMIZE'), 'SE': sub("Align Shells", align_menu(True)),
-                  'S': sub("Rotate Shell", rotate_menu()), 'SW': sub("Layout", layout_menu()),
-                  'W': sub("Unfold", unfold_menu()),
+                  'S': sub("Rotate Shell", rotate_menu()), 'SW': sub("Layout", layout_menu(context)),
+                  'W': sub("Unfold", unfold_menu(context)),
                   'NW': uv("Flip Along U", 'FLIP', settings={'flip_u': True, 'flip_v': False}, option=False)}
         linear = [uv("Auto Seams", 'AUTO_SEAMS'), DIVIDER, uv("Match Grid", 'GRID'), uv("Match UVs", 'MATCH'),
                   uv("Normalize", 'NORMALIZE'), uv("Straighten Border", 'STRAIGHTEN_BORDER'),
@@ -988,20 +1022,20 @@ def uv_tools(context):
                   uv("Unstack Shells", 'UNSTACK'), DIVIDER]
     elif mask == 'MESH_VERTEX':
         radial = {'E': uv("Optimize", 'OPTIMIZE'), 'SE': uv("Create UV Shell", 'SHELL'),
-                  'SW': sub("Layout", layout_menu()), 'W': sub("Unfold", unfold_menu()),
+                  'SW': sub("Layout", layout_menu(context)), 'W': sub("Unfold", unfold_menu(context)),
                   'NW': uv("Normalize", 'NORMALIZE')}
         linear = []
     elif mask == 'EDGE':
         radial = {'N': uv("Move and Sew Edges", 'STITCH'), 'NE': uv("Straighten Shell", 'STRAIGHTEN_SHELL'),
                   'E': uv("Optimize", 'OPTIMIZE'), 'SE': uv("Sew", 'SEW'), 'S': uv("Stitch Together", 'STITCH'),
-                  'SW': uv("Cut", 'CUT'), 'W': sub("Unfold", unfold_menu()),
+                  'SW': uv("Cut", 'CUT'), 'W': sub("Unfold", unfold_menu(context)),
                   'NW': uv("Orient Shell to Edges", 'ORIENT_EDGE')}
         linear = []
     else:
         radial = {'N': sub("Mapping", mapping_uv()), 'NE': uv("Straighten UVs", 'STRAIGHTEN'),
                   'E': uv("Optimize", 'OPTIMIZE'), 'SE': uv("Create UV Shell", 'SHELL'),
-                  'S': sub("Rotate Faces", rotate_menu()), 'SW': sub("Layout", layout_menu()),
-                  'W': sub("Unfold", unfold_menu()), 'NW': uv("Normalize", 'NORMALIZE')}
+                  'S': sub("Rotate Faces", rotate_menu()), 'SW': sub("Layout", layout_menu(context)),
+                  'W': sub("Unfold", unfold_menu(context)), 'NW': uv("Normalize", 'NORMALIZE')}
         linear = [uv("Cycle", 'CYCLE'), uv("Flip", 'FLIP'), uv("Match Grid", 'GRID'), uv("Match UVs", 'MATCH'),
                   uv("Symmetrize", 'SYMMETRIZE'), DIVIDER]
 

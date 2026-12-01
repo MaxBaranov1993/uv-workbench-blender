@@ -614,6 +614,88 @@ assert max(p[0] for p in quad_uvs) <= 0.25 + 1e-4
 assert hasattr(bpy.ops.uv_workbench, "uv_group_edit")
 print("PASS Edit Region snapping, neighbour docking, linked borders, nudging and refit", flush=True)
 
+# Stack in Group and Spread Layout X / Y / XY (modular walls with overlapping offset inside the region).
+bpy.ops.object.mode_set(mode='OBJECT')
+# Build a row of 6 vertical wall panels (0.8m wide × 2.4m tall) spaced along X, like Screenshot 2.
+wall_mesh = bpy.data.meshes.new("Walls")
+wall_bm = bmesh.new()
+for i in range(6):
+    x0 = i * 1.0
+    v0 = wall_bm.verts.new((x0, 0.0, 0.0))
+    v1 = wall_bm.verts.new((x0 + 0.8, 0.0, 0.0))
+    v2 = wall_bm.verts.new((x0 + 0.8, 0.0, 2.4))
+    v3 = wall_bm.verts.new((x0, 0.0, 2.4))
+    wall_bm.faces.new((v0, v1, v2, v3))
+wall_bm.to_mesh(wall_mesh)
+wall_bm.free()
+walls = bpy.data.objects.new("Walls", wall_mesh)
+context.collection.objects.link(walls)
+edit(walls)
+bpy.ops.mesh.select_all(action='SELECT')
+s.uv_groups.clear()
+wall_group = uv_groups.add_group(context, (0.0, 0.5, 0.5, 1.0), "Walls")
+wall_group.margin = 0.0
+wall_group.orient = True
+assert group_op('UNFOLD', group=0) == {'FINISHED'}
+
+# 1) STACK: all 6 panels sit strictly on top of each other inside [0..0.5, 0.5..1.0], uniform size.
+assert group_op('STACK', group=0) == {'FINISHED'}
+assert wall_group.mode == 'STACK'
+wall_data = meshes(context)
+stack_boxes = [uv_groups.box(wall_data[0], nodes) for _faces, nodes in wall_data[0].islands]
+assert len(stack_boxes) == 6
+for b in stack_boxes:
+    assert b[0] >= -1e-4 and b[2] <= 0.5 + 1e-4 and b[1] >= 0.5 - 1e-4 and b[3] <= 1.0 + 1e-4, b
+    assert abs(b[0] - stack_boxes[0][0]) < 1e-4 and abs(b[1] - stack_boxes[0][1]) < 1e-4, (b, stack_boxes[0])
+
+# 2) SPREAD_U (Layout X): panels spread along U strictly inside [0..0.5, 0.5..1.0], all 6 have distinct U offsets,
+#    uniform texel density, and adjacent 3D walls never get the same U offset!
+bpy.ops.mesh.select_all(action='DESELECT')  # also verifies fallback to group's member shells when nothing selected
+assert group_op('SPREAD_U', group=0) == {'FINISHED'}
+assert wall_group.mode == 'SPREAD_U'
+wall_data = meshes(context, include_unselected=True)
+spread_u_boxes = [uv_groups.box(wall_data[0], nodes) for _faces, nodes in wall_data[0].islands]
+u_mins = sorted(round(b[0], 4) for b in spread_u_boxes)
+widths = [b[2] - b[0] for b in spread_u_boxes]
+assert len(set(u_mins)) == 6, f"Expected 6 distinct U offsets, got {u_mins}"
+assert min(b[0] for b in spread_u_boxes) >= -1e-4 and max(b[2] for b in spread_u_boxes) <= 0.5 + 1e-4
+assert min(b[1] for b in spread_u_boxes) >= 0.5 - 1e-4 and max(b[3] for b in spread_u_boxes) <= 1.0 + 1e-4
+assert max(widths) - min(widths) < 1e-4, f"Uniform texel density broken: {widths}"
+# Verify overlaps happen (each wall keeps full height ~0.5 instead of shrinking to 1/6 width like Pack!).
+assert sum(widths) > 0.5 + 1e-3, f"Expected overlapping full-scale walls, sum(widths)={sum(widths)}"
+
+# 3) SPREAD_V (Layout Y) & SPREAD_UV (Layout XY) — both stay strictly inside region and break repetition.
+assert group_op('SPREAD_V', group=0) == {'FINISHED'}
+wall_data = meshes(context, include_unselected=True)
+spread_v_boxes = [uv_groups.box(wall_data[0], nodes) for _faces, nodes in wall_data[0].islands]
+assert len({round(b[1], 4) for b in spread_v_boxes}) == 6
+assert min(b[1] for b in spread_v_boxes) >= 0.5 - 1e-4 and max(b[3] for b in spread_v_boxes) <= 1.0 + 1e-4
+
+assert group_op('SPREAD_UV', group=0) == {'FINISHED'}
+wall_data = meshes(context, include_unselected=True)
+spread_xy_boxes = [uv_groups.box(wall_data[0], nodes) for _faces, nodes in wall_data[0].islands]
+assert len({(round(b[0], 4), round(b[1], 4)) for b in spread_xy_boxes}) == 6
+for b in spread_xy_boxes:
+    assert b[0] >= -1e-4 and b[2] <= 0.5 + 1e-4 and b[1] >= 0.5 - 1e-4 and b[3] <= 1.0 + 1e-4, b
+
+# 4) Explicit Offset Step + Sequential order + Copy/Paste preserves spread settings.
+wall_group.spread_order = 'SEQUENTIAL'
+wall_group.spread_step = 0.08
+wall_group.spread_scale = 0.75
+assert group_op('SPREAD_U', group=0) == {'FINISHED'}
+wall_data = meshes(context, include_unselected=True)
+step_boxes = [uv_groups.box(wall_data[0], nodes) for _faces, nodes in wall_data[0].islands]
+for b in step_boxes:
+    assert b[0] >= -1e-4 and b[2] <= 0.5 + 1e-4, b
+serialized = uv_groups.groups_to_json(context)
+assert uv_groups.groups_from_json(context, serialized) == 1
+pasted = s.uv_groups[-1]
+assert abs(pasted.spread_scale - 0.75) < 1e-5 and abs(pasted.spread_step - 0.08) < 1e-5 and pasted.spread_order == 'SEQUENTIAL'
+
+# 5) ACTIVATE action switches active group cleanly (used by Unfold panel picker).
+assert group_op('ACTIVATE', group=0) == {'FINISHED'} and s.uv_group_index == 0
+print("PASS Stack, Layout X/Y/XY (Anti-Repeat, Sequential, Step, Scale) and Active Group picker", flush=True)
+
 # Reset Workbench Settings keeps the groups and their ids.
 count, uid = len(s.uv_groups), s.uv_group_uid
 assert command('CLEAR_SETTINGS') == {'FINISHED'}

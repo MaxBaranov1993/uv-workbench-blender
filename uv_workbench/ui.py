@@ -306,6 +306,17 @@ class UVW_PT_unfold(UVW_PT_base, bpy.types.Panel):
             button(row, action)
             tool(row, action)
         row = self.layout.row(align=True)
+        if 0 <= s.uv_group_index < len(s.uv_groups):
+            active = s.uv_groups[s.uv_group_index]
+            op = row.operator("uv_workbench.uv_group", text=f"Unfold → {active.name}", icon='UV')
+            op.action = 'UNFOLD'
+            op.group = s.uv_group_index
+            if len(s.uv_groups) > 1:
+                row.menu("UVW_MT_uv_group_pick", text="", icon='DOWNARROW_HLT')
+        else:
+            op = row.operator("uv_workbench.uv_group", text="Unfold to Group", icon='UV')
+            op.action = 'UNFOLD'
+        row = self.layout.row(align=True)
         button(row, 'UNFOLD_ALONG')
         row.prop(s, "unfold_axis", expand=True)
         row = self.layout.row(align=True)

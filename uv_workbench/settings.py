@@ -44,7 +44,14 @@ class UVW_Group(bpy.types.PropertyGroup):
                                  "proportions; it may run past the region along U, where the trim repeats"),
         ('FIT_U', "Trim Width", "Vertical trim: each shell takes the width of the region and keeps its "
                                 "proportions; it may run past the region along V"),
-        ('PACK', "Pack", "The shells are packed side by side inside the region"),
+        ('PACK', "Pack", "The shells are packed side by side inside the region without overlaps"),
+        ('STACK', "Stack", "Stack shells on top of each other inside the region, keeping uniform texel density"),
+        ('SPREAD_U', "Layout X", "Distribute shells along U inside the region (overlaps allowed) so repeated walls "
+                                 "do not show the same texture spot"),
+        ('SPREAD_V', "Layout Y", "Distribute shells along V inside the region (overlaps allowed) so repeated walls "
+                                 "do not show the same texture spot"),
+        ('SPREAD_UV', "Layout XY", "Distribute shells across both U and V inside the region (overlaps allowed) "
+                                   "to break texture repetition on modular panels"),
         ('KEEP', "Move Only", "The shells are moved into the region and keep their size (texel density)"),
     ), default='FIT')
     anchor: IntProperty(name="Anchor", default=4, min=0, max=8,
@@ -53,6 +60,18 @@ class UVW_Group(bpy.types.PropertyGroup):
                           description="Gap kept free along the border of the region, in UV units")
     orient: BoolProperty(name="Auto Orient", default=True,
                          description="Straighten each shell and turn it a quarter where that fits the region better")
+    spread_scale: FloatProperty(
+        name="Shell Scale", default=1.0, min=0.1, max=1.0, precision=2, subtype='FACTOR',
+        description="Size of shells inside the region for Layout X/Y/XY (lower values create more offset room "
+                    "for square panels)")
+    spread_step: FloatProperty(
+        name="Offset Step", default=0.0, min=0.0, max=1.0, precision=3,
+        description="Shift between consecutive shells as a fraction of the region (0 = spread evenly across "
+                    "the whole region)")
+    spread_order: EnumProperty(name="Order", items=(
+        ('ANTI_REPEAT', "Anti-Repeat", "Adjacent 3D panels get maximally different UV offsets so stains never repeat"),
+        ('SEQUENTIAL', "Sequential", "Shift shells smoothly along their 3D order from one side of the region to the other"),
+    ), default='ANTI_REPEAT')
     show: BoolProperty(name="Show", default=True, update=redraw_uv_editors)
 
 

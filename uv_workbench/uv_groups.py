@@ -17,7 +17,7 @@ Everything is done with the add-on's own UV code and Blender's unwrap and pack o
 
 import json
 from contextlib import contextmanager
-from math import log, pi
+from math import ceil, log, pi, sqrt
 
 import blf
 import bmesh
@@ -80,7 +80,8 @@ def groups_to_json(context):
     if not len(groups):
         raise ValueError("There are no UV groups to copy")
     return json.dumps([{'name': g.name, 'rect': [g.u_min, g.v_min, g.u_max, g.v_max], 'mode': g.mode,
-                        'anchor': g.anchor, 'margin': g.margin, 'orient': g.orient, 'color': list(g.color)}
+                        'anchor': g.anchor, 'margin': g.margin, 'orient': g.orient, 'color': list(g.color),
+                        'spread_scale': g.spread_scale, 'spread_step': g.spread_step, 'spread_order': g.spread_order}
                        for g in groups])
 
 
@@ -93,7 +94,7 @@ def groups_from_json(context, text):
         raise ValueError("The clipboard holds no UV groups")
     for item in items:
         group = add_group(context, [float(value) for value in item['rect']], str(item.get('name', "")))
-        for name in ('mode', 'anchor', 'margin', 'orient', 'color'):
+        for name in ('mode', 'anchor', 'margin', 'orient', 'color', 'spread_scale', 'spread_step', 'spread_order'):
             if name in item:
                 try:
                     setattr(group, name, item[name])
@@ -333,6 +334,196 @@ def check_region(group):
     return rect
 
 
+def _halton(index, base=2):
+    """Low-discrepancy Van der Corput / Halton value in [0, 1) for anti-repeat slot ordering."""
+    result = 0.0
+    factor = 1.0 / base
+    while index > 0:
+        result += factor * (index % base)
+        index //= base
+        factor /= base
+    return result
+
+
+def _anti_repeat_perm(count):
+    """Bijective permutation of range(count) where consecutive items jump across the full range."""
+    if count <= 2:
+        return list(range(count))
+    # Sort indices by Van der Corput radical inverse: neighbours in the output sit far apart in slot index.
+    return sorted(range(count), key=lambda i: (_halton(i, 2), i))
+
+
+def _sort_shells_3d(shells):
+    """Order shells along their dominant 3D world-space axis so adjacent walls are consecutive."""
+    if len(shells) <= 1:
+        return list(shells)
+    entries = []
+    for shell in shells:
+        mesh, _nodes, faces = shell
+        world = mesh.obj.matrix_world
+        if faces:
+            center = sum((world @ face.calc_center_median() for face in faces), Vector()) / len(faces)
+        else:
+            center = Vector()
+        entries.append((center, shell))
+    spans = [max(c[a] for c, _ in entries) - min(c[a] for c, _ in entries) for a in range(3)]
+    axes = sorted(range(3), key=lambda a: spans[a], reverse=True)
+    entries.sort(key=lambda item: (item[0][axes[0]], item[0][axes[1]], item[0][axes[2]]))
+    return [shell for _center, shell in entries]
+
+
+def _up_turn(mesh, faces):
+    """Nearest 90° turn (0, pi/2, pi, -pi/2) that points world +Z toward UV +V, or None if shell is flat in Z."""
+    world = mesh.obj.matrix_world.to_3x3()
+    layer = mesh.layer
+    vec = Vector((0.0, 0.0))
+    total_dz = 0.0
+    for face in faces:
+        loops = face.loops
+        count = len(loops)
+        for i in range(count):
+            a, b = loops[i], loops[(i + 1) % count]
+            dz = (world @ (b.vert.co - a.vert.co)).z
+            if abs(dz) > 1e-6:
+                duv = b[layer].uv - a[layer].uv
+                if duv.length_squared > 1e-12:
+                    vec += duv * dz
+                    total_dz += abs(dz)
+    if total_dz <= 1e-5 or vec.length_squared <= 1e-12:
+        return None
+    if abs(vec.y) >= abs(vec.x):
+        return 0.0 if vec.y >= 0.0 else pi
+    return (pi / 2) if vec.x >= 0.0 else (-pi / 2)
+
+
+def _orient_shells(shells, rect, mode, orient):
+    r0, s0, r1, s1 = rect
+    region_w, region_h = r1 - r0, s1 - s0
+    boxes = []
+    ref_portrait = None
+    for mesh, nodes, faces in shells:
+        if orient:
+            angle = edit.orientation(mesh, nodes)
+            if abs(angle) > 1e-6:
+                turn(mesh, nodes, angle)
+            up = _up_turn(mesh, faces)
+            if up is not None:
+                if abs(up) > 1e-6:
+                    turn(mesh, nodes, up)
+            else:
+                u0, v0, u1, v1 = box(mesh, nodes)
+                w, h = u1 - u0, v1 - v0
+                if quarter_helps(mode, w, h, region_w, region_h):
+                    turn(mesh, nodes, pi / 2)
+                elif abs(w - h) > EPSILON:
+                    # Keep flat shells oriented consistently with each other in square regions.
+                    if ref_portrait is None:
+                        ref_portrait = (h > w) if mode != 'SPREAD_V' else False
+                    if (h > w) != ref_portrait and abs(region_w - region_h) <= max(region_w, region_h) * 0.05:
+                        turn(mesh, nodes, pi / 2)
+        u0, v0, u1, v1 = box(mesh, nodes)
+        boxes.append((u0, v0, max(u1 - u0, EPSILON), max(v1 - v0, EPSILON)))
+    return boxes
+
+
+def stack_in_region(shells, rect, anchor=4, orient=True):
+    """Stack shells cleanly on top of each other inside rect with uniform texel density and zero overflow."""
+    r0, s0, r1, s1 = rect
+    region_w, region_h = r1 - r0, s1 - s0
+    boxes = _orient_shells(shells, rect, 'FIT', orient)
+    max_w = max(w for _u0, _v0, w, _h in boxes)
+    max_h = max(h for _u0, _v0, _w, h in boxes)
+    scale = min(region_w / max(max_w, EPSILON), region_h / max(max_h, EPSILON))
+    ax, ay = (anchor % 3) / 2, (anchor // 3) / 2
+    for (mesh, nodes, _faces), (u0, v0, w, h) in zip(shells, boxes):
+        sw, sh = w * scale, h * scale
+        corner = Vector((r0 + (region_w - sw) * ax, s0 + (region_h - sh) * ay))
+        low = Vector((u0, v0))
+        move_nodes(mesh, nodes, lambda point: corner + (point - low) * scale)
+
+
+def spread_in_region(shells, rect, mode, anchor=4, orient=True, spread_scale=1.0, spread_step=0.0, order='ANTI_REPEAT'):
+    """Distribute shells along U (SPREAD_U), V (SPREAD_V), or both (SPREAD_UV) inside rect.
+
+    Overlaps are allowed so shells keep full texel density instead of shrinking like Pack, while every shell
+    stays strictly inside rect and adjacent 3D walls get distinct UV offsets to break texture repetition."""
+    r0, s0, r1, s1 = rect
+    region_w, region_h = r1 - r0, s1 - s0
+    ordered = _sort_shells_3d(shells)
+    boxes = _orient_shells(ordered, rect, mode, orient)
+    max_w = max(w for _u0, _v0, w, _h in boxes)
+    max_h = max(h for _u0, _v0, _w, h in boxes)
+    base_scale = min(region_w / max(max_w, EPSILON), region_h / max(max_h, EPSILON))
+    factor = max(0.1, min(1.0, spread_scale))
+    scale = base_scale * factor
+    count = len(ordered)
+
+    # If shells completely fill the spread axis (e.g. square panels in a square region) at default scale=1.0,
+    # shrink slightly so multi-shell spread always produces visible texture variation right away.
+    if count > 1 and factor >= 0.999:
+        travel_u = region_w - max_w * scale
+        travel_v = region_h - max_h * scale
+        needs_room = ((mode == 'SPREAD_U' and travel_u < 0.02 * region_w)
+                      or (mode == 'SPREAD_V' and travel_v < 0.02 * region_h)
+                      or (mode == 'SPREAD_UV' and min(travel_u / max(region_w, EPSILON),
+                                                      travel_v / max(region_h, EPSILON)) < 0.02))
+        if needs_room:
+            scale *= 0.80
+
+    ax, ay = (anchor % 3) / 2, (anchor // 3) / 2
+    perm = _anti_repeat_perm(count) if order == 'ANTI_REPEAT' else list(range(count))
+
+    def wrap_fraction(offset, travel):
+        if travel <= EPSILON:
+            return 0.0
+        ratio = offset / travel
+        if ratio <= 1.0 + 1e-6:
+            return min(ratio, 1.0)
+        frac = ratio % 1.0
+        return frac
+
+    # Precompute 2D grid slots for SPREAD_UV when step == 0 (Auto).
+    grid_slots = []
+    if mode == 'SPREAD_UV' and count > 1:
+        cols = max(1, min(count, round(sqrt(count * (region_w / max(region_h, EPSILON))))))
+        rows = max(1, ceil(count / cols))
+        for i in range(count):
+            col, row = i % cols, i // cols
+            tx = (col / (cols - 1)) if cols > 1 else ax
+            ty = (row / (rows - 1)) if rows > 1 else ay
+            grid_slots.append((tx, ty))
+
+    for k, ((mesh, nodes, _faces), (u0, v0, w, h)) in enumerate(zip(ordered, boxes)):
+        sw, sh = w * scale, h * scale
+        travel_u = max(0.0, region_w - sw)
+        travel_v = max(0.0, region_h - sh)
+        slot = perm[k]
+        if count == 1:
+            tx, ty = ax, ay
+        elif mode == 'SPREAD_U':
+            if spread_step > 1e-6:
+                tx = wrap_fraction(slot * spread_step * region_w, travel_u)
+            else:
+                tx = slot / (count - 1)
+            ty = ay
+        elif mode == 'SPREAD_V':
+            tx = ax
+            if spread_step > 1e-6:
+                ty = wrap_fraction(slot * spread_step * region_h, travel_v)
+            else:
+                ty = slot / (count - 1)
+        else:  # SPREAD_UV
+            if spread_step > 1e-6:
+                cols = max(1, int(travel_u / max(spread_step * region_w, EPSILON)) + 1)
+                tx = wrap_fraction((slot % cols) * spread_step * region_w, travel_u)
+                ty = wrap_fraction((slot // cols) * spread_step * region_h, travel_v)
+            else:
+                tx, ty = grid_slots[slot]
+        corner = Vector((r0 + travel_u * tx, s0 + travel_v * ty))
+        low = Vector((u0, v0))
+        move_nodes(mesh, nodes, lambda point: corner + (point - low) * scale)
+
+
 def send(context, group, shells):
     """Put shells [(mesh, nodes, faces)] into a group's region and make them members of the group."""
     if not shells:
@@ -345,6 +536,11 @@ def send(context, group, shells):
                 if abs(angle) > 1e-6:
                     turn(mesh, nodes, angle)
         pack(context, shells, rect, group.orient, context.scene.uv_workbench.layout_margin)
+    elif group.mode == 'STACK':
+        stack_in_region(shells, rect, group.anchor, group.orient)
+    elif group.mode in {'SPREAD_U', 'SPREAD_V', 'SPREAD_UV'}:
+        spread_in_region(shells, rect, group.mode, group.anchor, group.orient,
+                         group.spread_scale, group.spread_step, group.spread_order)
     else:
         mode = 'FIT' if group.mode == 'PACK' else group.mode
         for mesh, nodes, _faces in shells:
@@ -1003,11 +1199,20 @@ class UVW_OT_uv_group(bpy.types.Operator):
         ('UNFOLD', "Unfold to Group", "The selected faces become shells of their own, are unfolded, straightened "
                                       "and fitted into the region of the group"),
         ('FIT', "Fit to Group", "Put the selected shells into the region of the group as they are"),
+        ('STACK', "Stack in Group", "Stack the selected shells (or the group's shells) on top of each other inside "
+                                    "the region with uniform texel density"),
+        ('SPREAD_U', "Layout X in Group", "Distribute shells along U inside the region (overlaps allowed) so "
+                                          "adjacent walls do not repeat the same texture spot"),
+        ('SPREAD_V', "Layout Y in Group", "Distribute shells along V inside the region (overlaps allowed) so "
+                                          "adjacent walls do not repeat the same texture spot"),
+        ('SPREAD_UV', "Layout XY in Group", "Distribute shells across U and V inside the region (overlaps allowed) "
+                                            "to break texture repetition on modular panels"),
         ('AUTO', "Auto Group", "Send every selected shell to the group whose region has its proportions"),
         ('ASSIGN', "Assign", "Make the selected shells members of the group without moving them"),
         ('UNASSIGN', "Remove from Groups", "The selected shells belong to no group any more"),
         ('SELECT', "Select Group", "Select the shells of the group"),
         ('PACK_ALL', "Lay Out All Groups", "Put the shells of every group into the region of their group again"),
+        ('ACTIVATE', "Set Active Group", "Make this UV group active"),
         ('COPY', "Copy Groups", "Copy all groups (regions, names, settings) to the clipboard"),
         ('PASTE', "Paste Groups", "Add the groups from the clipboard: a trim layout from another scene or file"),
     ], options={'SKIP_SAVE'})
@@ -1154,6 +1359,9 @@ class UVW_OT_uv_group(bpy.types.Operator):
                     new.mode, new.anchor, new.orient, new.margin = mode, anchor, orient, margin
             return None
 
+        if action == 'ACTIVATE':
+            s.uv_group_index = index
+            return None
         self.need_edit(context)
         s.uv_group_index = index
         if action == 'FROM_SELECTION':
@@ -1214,6 +1422,19 @@ class UVW_OT_uv_group(bpy.types.Operator):
             if not found:
                 raise ValueError(f"No shell belongs to “{group.name}”")
             return f"{found} shell(s) in {group.name}"
+        if action in {'STACK', 'SPREAD_U', 'SPREAD_V', 'SPREAD_UV'}:
+            group.mode = action
+            shells = selected_shells(context)
+            if not shells:
+                # If nothing is selected, re-lay out the shells that already belong to this group.
+                data = meshes(context, include_unselected=True)
+                shells = [(mesh, mesh.islands[i][1], mesh.islands[i][0])
+                          for mesh in data for i in members(mesh, group.uid)]
+            if not shells:
+                raise ValueError(f"Select shells or assign shells to “{group.name}” first")
+            send(context, group, shells)
+            labels = {'STACK': "Stack", 'SPREAD_U': "Layout X", 'SPREAD_V': "Layout Y", 'SPREAD_UV': "Layout XY"}
+            return f"{len(shells)} shell(s) → {group.name} ({labels[action]})"
         shells = selected_shells(context)
         if not shells:
             raise ValueError("Select a UV shell or components on it")
@@ -1846,12 +2067,22 @@ def draw_groups_ui(layout, context, compact=False):
     group_button(row, 'FIT', "Fit to Group")
     group_button(row, 'AUTO', "Auto Group")
     row = column.row(align=True)
+    group_button(row, 'STACK', "Stack")
+    group_button(row, 'SPREAD_U', "Layout X")
+    group_button(row, 'SPREAD_V', "Layout Y")
+    group_button(row, 'SPREAD_UV', "XY")
+    row = column.row(align=True)
     group_button(row, 'ASSIGN', "Assign")
     group_button(row, 'UNASSIGN', "Remove")
     group_button(row, 'SELECT', "Select")
     group_button(layout, 'PACK_ALL', "Lay Out All Groups", 'FILE_REFRESH')
     box_layout = layout.box()
     box_layout.prop(group, "mode")
+    if group.mode in {'SPREAD_U', 'SPREAD_V', 'SPREAD_UV'}:
+        row = box_layout.row(align=True)
+        row.prop(group, "spread_scale", text="Scale")
+        row.prop(group, "spread_step", text="Step")
+        box_layout.prop(group, "spread_order")
     row = box_layout.row(align=True)
     row.prop(group, "orient", toggle=True)
     row.prop(s, "uv_group_rectify", text="Rectify", toggle=True)
@@ -1901,6 +2132,19 @@ class UVW_OT_uv_group_anchor(bpy.types.Operator):
         return {'FINISHED'}
 
 
+class UVW_MT_uv_group_pick(bpy.types.Menu):
+    bl_idname = "UVW_MT_uv_group_pick"
+    bl_label = "Active UV Group"
+
+    def draw(self, context):
+        s = context.scene.uv_workbench
+        for idx, group in enumerate(s.uv_groups):
+            icon = 'RADIOBUT_ON' if idx == s.uv_group_index else 'RADIOBUT_OFF'
+            op = self.layout.operator("uv_workbench.uv_group", text=group.name, icon=icon)
+            op.action = 'ACTIVATE'
+            op.group = idx
+
+
 class UVW_PT_groups(bpy.types.Panel):
     bl_idname = "UVW_PT_groups"
     bl_label = "UV Groups"
@@ -1917,7 +2161,8 @@ class UVW_PT_groups(bpy.types.Panel):
         draw_groups_ui(self.layout, context)
 
 
-classes = (UVW_UL_uv_groups, UVW_OT_uv_group, UVW_OT_uv_group_draw, UVW_OT_uv_group_edit, UVW_OT_uv_group_anchor)
+classes = (UVW_UL_uv_groups, UVW_MT_uv_group_pick, UVW_OT_uv_group, UVW_OT_uv_group_draw,
+           UVW_OT_uv_group_edit, UVW_OT_uv_group_anchor)
 
 
 def register():
