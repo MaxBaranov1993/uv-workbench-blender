@@ -47,7 +47,9 @@ def register_icons():
     for key in TOOLS:
         path = images / f"{key.lower()}.png"
         if path.is_file():
-            ICON_SET.load(key, str(path), 'IMAGE')
+            preview = ICON_SET.load(key, str(path), 'IMAGE', force_reload=True)
+            preview.icon_size[:]
+            preview.image_size[:]
 
 
 def unregister_icons():
