@@ -17,7 +17,7 @@ Everything is done with the add-on's own UV code and Blender's unwrap and pack o
 
 import json
 from contextlib import contextmanager
-from math import ceil, log, pi, sqrt
+from math import ceil, cos, log, pi, radians, sqrt
 
 import blf
 import bmesh
@@ -426,8 +426,160 @@ def _orient_shells(shells, rect, mode, orient):
     return boxes
 
 
+def _shell_world_area(mesh, faces):
+    """True 3D surface area of faces in world space (accounts for non-uniform object scale)."""
+    world = mesh.obj.matrix_world
+    total = 0.0
+    for face in faces:
+        verts = [world @ v.co for v in face.verts]
+        if len(verts) < 3:
+            continue
+        p0 = verts[0]
+        for i in range(1, len(verts) - 1):
+            total += (verts[i] - p0).cross(verts[i + 1] - p0).length * 0.5
+    return total
+
+
+def _shell_uv_area(mesh, faces):
+    """Unsigned 2D UV area of faces."""
+    layer = mesh.layer
+    total = 0.0
+    for face in faces:
+        pts = [loop[layer].uv for loop in face.loops]
+        n = len(pts)
+        if n < 3:
+            continue
+        area = 0.0
+        for i in range(n):
+            a, b = pts[i], pts[(i + 1) % n]
+            area += a.x * b.y - b.x * a.y
+        total += abs(area) * 0.5
+    return total
+
+
+def equalize_world_scale(shells):
+    """Normalize every shell to 1 UV unit = 1 world meter so all shells share identical world texel density."""
+    for mesh, nodes, faces in shells:
+        area_3d = _shell_world_area(mesh, faces)
+        area_uv = _shell_uv_area(mesh, faces)
+        if area_3d <= 1e-10 or area_uv <= 1e-10:
+            continue
+        factor = sqrt(area_3d / area_uv)
+        if abs(factor - 1.0) <= 1e-4:
+            continue
+        u0, v0, u1, v1 = box(mesh, nodes)
+        center = Vector(((u0 + u1) * 0.5, (v0 + v1) * 0.5))
+        move_nodes(mesh, nodes, lambda point, c=center, k=factor: c + (point - c) * k)
+
+
+def _project_planar_world(mesh, faces, max_angle_deg=5.0):
+    """If faces form a flat planar island in world space, project them directly onto their exact world plane.
+
+    Guarantees 0% distortion, 1:1 world-meter scale, immune to non-uniform object scale, window cutouts and
+    skinny triangulation, with vertical walls aligned strictly upright (+Z → +V) and positive non-flipped winding.
+    Returns True if projected, False if the island is curved/multi-angle."""
+    if not faces:
+        return False
+    world = mesh.obj.matrix_world
+    normal_mat = world.to_3x3().inverted_safe().transposed()
+    avg_n = Vector((0.0, 0.0, 0.0))
+    face_normals = []
+    for face in faces:
+        verts = [world @ v.co for v in face.verts]
+        if len(verts) < 3:
+            continue
+        # Area-weighted world normal via triangle fan so degenerate triangles cannot skew the plane.
+        fn = Vector((0.0, 0.0, 0.0))
+        p0 = verts[0]
+        for i in range(1, len(verts) - 1):
+            fn += (verts[i] - p0).cross(verts[i + 1] - p0)
+        area2 = fn.length
+        if area2 <= 1e-12:
+            n = (normal_mat @ face.normal).normalized()
+        else:
+            n = fn / area2
+        avg_n += n * max(area2, 1e-9)
+        face_normals.append(n)
+    if avg_n.length <= 1e-10 or not face_normals:
+        return False
+    avg_n.normalize()
+    cos_limit = cos(radians(max_angle_deg))
+    if any(n.dot(avg_n) < cos_limit for n in face_normals):
+        return False
+    # Build right-handed orthonormal basis (U, V) with U × V = +avg_n so UV winding is always positive (non-flipped).
+    ref_v = Vector((0.0, 0.0, 1.0)) if abs(avg_n.z) < 0.95 else Vector((0.0, 1.0, 0.0))
+    v_axis = ref_v - avg_n * ref_v.dot(avg_n)
+    if v_axis.length <= 1e-8:
+        return False
+    v_axis.normalize()
+    u_axis = v_axis.cross(avg_n).normalized()
+    layer = mesh.layer
+    for face in faces:
+        for loop in face.loops:
+            pw = world @ loop.vert.co
+            loop[layer].uv = (pw.dot(u_axis), pw.dot(v_axis))
+    return True
+
+
+def _patch_needs_cut(patch, angle_defect_rad=radians(30.0)):
+    """True when a seam-bounded patch is closed or has non-developable 3D corners (box corners, frames, solids)."""
+    edges = {edge for face in patch for edge in face.edges}
+    inner = {edge for edge in edges if not edge.seam and sum(other in patch for other in edge.link_faces) == 2}
+    rim = edges - inner
+    if not rim:
+        return True  # closed solid (box, beam with caps, closed truss) cannot unfold flat without seams
+    rim_verts = {v for edge in rim for v in edge.verts}
+    patch_verts = {v for face in patch for v in face.verts}
+    # Check Gaussian curvature (angle defect) at strictly interior vertices.
+    for vert in patch_verts - rim_verts:
+        total_angle = 0.0
+        for loop in vert.link_loops:
+            if loop.face in patch:
+                total_angle += loop.calc_angle()
+        if abs(2.0 * pi - total_angle) > angle_defect_rad:
+            return True
+    # Also split if a patch mixes faces at sharp angles (>60°) AND has explicit cyan sharp edges inside it.
+    sharp_inner = [edge for edge in inner if not edge.smooth]
+    if sharp_inner:
+        ref = next(iter(patch)).normal
+        if any(face.normal.dot(ref) < 0.5 for face in patch):
+            return True
+    return False
+
+
+def _auto_cut_hard_surface(faces, angle_deg=45.0):
+    """Automatically mark seams on closed 3D solids and non-developable hard-surface corners (frames, beams, walls).
+
+    Leaves open developable patches (flat walls, 2-face L-corners, open smooth strips/pipes) intact.
+    Returns number of edges marked as seams."""
+    faces = set(faces)
+    angle_rad = radians(max(1.0, angle_deg))
+    cuts = 0
+
+    def split_patches(predicate):
+        nonlocal cuts
+        neighbours = lambda face: (other for edge in face.edges if not edge.seam
+                                   for other in edge.link_faces if other in faces and other is not face)
+        for patch in connected(list(faces), neighbours):
+            patch = set(patch)
+            if not _patch_needs_cut(patch):
+                continue
+            edges = {edge for face in patch for edge in face.edges}
+            for edge in edges:
+                if not edge.seam and sum(other in patch for other in edge.link_faces) == 2 and predicate(edge):
+                    edge.seam = True
+                    cuts += 1
+
+    # Pass 1: honour explicit Maya Hard / Blender cyan Sharp edges first.
+    split_patches(lambda e: not e.smooth)
+    # Pass 2: if any sub-patch is still closed or has 3D box corners, cut along hard angle creases.
+    split_patches(lambda e: e.is_manifold and e.calc_face_angle() >= angle_rad)
+    return cuts
+
+
 def stack_in_region(shells, rect, anchor=4, orient=True):
     """Stack shells cleanly on top of each other inside rect with uniform texel density and zero overflow."""
+    equalize_world_scale(shells)
     r0, s0, r1, s1 = rect
     region_w, region_h = r1 - r0, s1 - s0
     boxes = _orient_shells(shells, rect, 'FIT', orient)
@@ -447,6 +599,7 @@ def spread_in_region(shells, rect, mode, anchor=4, orient=True, spread_scale=1.0
 
     Overlaps are allowed so shells keep full texel density instead of shrinking like Pack, while every shell
     stays strictly inside rect and adjacent 3D walls get distinct UV offsets to break texture repetition."""
+    equalize_world_scale(shells)
     r0, s0, r1, s1 = rect
     region_w, region_h = r1 - r0, s1 - s0
     ordered = _sort_shells_3d(shells)
@@ -530,11 +683,9 @@ def send(context, group, shells):
         raise ValueError("Select a UV shell or faces first")
     rect = check_region(group)
     if group.mode == 'PACK' and len(shells) > 1:
+        equalize_world_scale(shells)
         if group.orient:
-            for mesh, nodes, _faces in shells:
-                angle = edit.orientation(mesh, nodes)
-                if abs(angle) > 1e-6:
-                    turn(mesh, nodes, angle)
+            _orient_shells(shells, rect, 'PACK', True)
         pack(context, shells, rect, group.orient, context.scene.uv_workbench.layout_margin)
     elif group.mode == 'STACK':
         stack_in_region(shells, rect, group.anchor, group.orient)
@@ -672,6 +823,8 @@ def unfold_to_group(context, group):
             for loop in face.loops:
                 if any(other not in faces for other in loop.edge.link_faces):
                     loop.edge.seam = True
+        if s.uv_group_auto_cut:
+            _auto_cut_hard_surface(faces, s.seam_angle)
         open_rings(faces)
         mesh.bm.faces.index_update()
         picked[mesh.obj.name] = {face.index for face in faces}
@@ -700,13 +853,16 @@ def unfold_to_group(context, group):
     if not shells:
         raise ValueError("The selection has no mapped faces")
     straightened = 0
-    if s.uv_group_rectify:
-        for mesh, _nodes, faces in shells:
+    for mesh, _nodes, faces in shells:
+        if _project_planar_world(mesh, faces):
+            continue  # exact 0%-distortion world-space planar projection, upright +Z → +V
+        if s.uv_group_rectify:
             try:
                 edit.rectify(mesh, faces)
                 straightened += 1
             except ValueError:
                 pass  # triangles, n-gons, a pole or a closed ring: the unfolded shape is fitted as it is
+    equalize_world_scale(shells)
     send(context, group, shells)
     return len(shells), straightened
 
@@ -2111,7 +2267,8 @@ def draw_groups_ui(layout, context, compact=False):
     row.prop(group, "orient", toggle=True)
     row.prop(s, "uv_group_rectify", text="Rectify", toggle=True)
     row = box_layout.row(align=True)
-    row.prop(s, "uv_group_keep_uv_cuts", text="Keep UV Cuts", toggle=True)
+    row.prop(s, "uv_group_keep_uv_cuts", text="Keep Cuts", toggle=True)
+    row.prop(s, "uv_group_auto_cut", text="Auto Cut", toggle=True)
     group_button(row, 'CUT_SHARP', "Cut Sharp")
     box_layout.prop(group, "margin")
     grid = box_layout.column(align=True)

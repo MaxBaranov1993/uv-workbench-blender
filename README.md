@@ -3,7 +3,7 @@
 **Рабочий процесс Maya 2026 + RizomUV внутри Blender 5.3** — UV Toolkit, радиальные marking menus, верхняя полка Workbench, Multi-Cut, Merge Shells, UV-группы для трим-шитов, выделение насквозь, пивот по клавише **D** и гибридные горячие клавиши.
 
 ![Blender 5.3+](https://img.shields.io/badge/Blender-5.3%2B-orange)
-![Version 1.14.4](https://img.shields.io/badge/version-1.14.4-blue)
+![Version 1.15.0](https://img.shields.io/badge/version-1.15.0-blue)
 ![Workflow Maya + RizomUV](https://img.shields.io/badge/workflow-Maya%202026%20%2B%20RizomUV-00a896)
 ![Tests](https://img.shields.io/badge/tests-23%20headless%20%2B%2014%20GUI-brightgreen)
 

@@ -3,6 +3,7 @@
 Run: Blender --background --factory-startup --python-exit-code 1 --python tests/test_uv_groups.py
 """
 import json
+from math import sqrt
 from pathlib import Path
 import sys
 
@@ -743,6 +744,46 @@ assert len(meshes(context)[0].islands) == 1
 assert group_op('CUT_SHARP') == {'FINISHED'}
 assert group_op('UNFOLD', group=0) == {'FINISHED'}
 assert len(meshes(context)[0].islands) == 2, "Cut Sharp did not split along cyan sharp edge!"
+
+# 7) Senior game-dev hard-surface unwrap: closed triangulated wall with non-uniform scale (3.0 × 0.2 × 2.0) and NO seams!
+bpy.ops.object.mode_set(mode='OBJECT')
+bpy.ops.mesh.primitive_cube_add(size=1.0, location=(0, -6, 0))
+scaled_wall = context.active_object
+scaled_wall.scale = (3.0, 0.2, 2.0)  # non-uniform object scale!
+for layer in list(scaled_wall.data.uv_layers):
+    scaled_wall.data.uv_layers.remove(layer)  # unmapped closed 3D solid, zero seams
+context.view_layer.update()
+edit(scaled_wall)
+bpy.ops.mesh.select_all(action='SELECT')
+bpy.ops.mesh.quads_convert_to_tris()
+s.uv_groups.clear()
+g_hard = uv_groups.add_group(context, (0.0, 0.5, 0.5, 1.0), "HardSurface")
+assert g_hard.mode == 'PACK'  # default mode for new groups is Pack
+s.uv_group_auto_cut = True
+assert group_op('UNFOLD', group=0) == {'FINISHED'}
+w_data = meshes(context)[0]
+assert len(w_data.islands) == 6, f"Expected 6 clean planar sides from closed box, got {len(w_data.islands)}"
+# Check the 3m × 2m front wall (normal -Y) has true world aspect 1.5 (NOT 1.0!) and upright +Z → +V!
+world_m = scaled_wall.matrix_world
+front_islands = [
+    (faces, nodes) for faces, nodes in w_data.islands
+    if all(f.normal.y < -0.5 for f in faces)
+]
+assert len(front_islands) == 1
+f_faces, f_nodes = front_islands[0]
+fb = uv_groups.box(w_data, f_nodes)
+aspect = (fb[2] - fb[0]) / max(fb[3] - fb[1], 1e-6)
+assert abs(aspect - 1.5) < 0.02 or abs(aspect - 1.0 / 1.5) < 0.02, f"Non-uniform scale distorted UV aspect: {aspect}"
+# Every shell must stay strictly inside g_hard [0..0.5, 0.5..1.0] and share equal world texel density!
+densities = []
+for faces, nodes in w_data.islands:
+    ib = uv_groups.box(w_data, nodes)
+    assert ib[0] >= -1e-4 and ib[2] <= 0.5 + 1e-4 and ib[1] >= 0.5 - 1e-4 and ib[3] <= 1.0 + 1e-4, ib
+    a3 = uv_groups._shell_world_area(w_data, faces)
+    a2 = uv_groups._shell_uv_area(w_data, faces)
+    densities.append(sqrt(a2 / a3))
+assert max(densities) / min(densities) < 1.02, f"Texel density mismatch across hard-surface shells: {densities}"
+print("PASS Hard-surface Auto-Cut, world-space planar unwrap (non-uniform scale) and equal texel density", flush=True)
 print("PASS Stack, Layout X/Y/XY (Anti-Repeat, Sequential, Step, Scale), Keep UV Cuts and Cut Sharp", flush=True)
 
 # Reset Workbench Settings keeps the groups and their ids.

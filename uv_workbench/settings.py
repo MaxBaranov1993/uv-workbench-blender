@@ -183,6 +183,10 @@ class UVW_Settings(bpy.types.PropertyGroup):
         name="Keep UV Cuts", default=True,
         description="Preserve existing UV island borders when running Unfold to Group (like Maya/RizomUV Unfold). "
                     "Off: merge touching faces into one shell unless separated by a red seam")
+    uv_group_auto_cut: BoolProperty(
+        name="Auto Cut Hard", default=True,
+        description="Automatically cut closed 3D solids, frames and sharp/hard-angle corners in Unfold to Group "
+                    "so hard-surface architecture never crushes into overlapping triangles")
     uv_group_snap: IntProperty(
         name="Snap Divisions", default=32, min=1, max=4096,
         description="Ctrl while drawing or editing a region snaps its borders to this many steps per tile")
