@@ -53,7 +53,7 @@ class UVW_Group(bpy.types.PropertyGroup):
         ('SPREAD_UV', "Layout XY", "Distribute shells across both U and V inside the region (overlaps allowed) "
                                    "to break texture repetition on modular panels"),
         ('KEEP', "Move Only", "The shells are moved into the region and keep their size (texel density)"),
-    ), default='FIT')
+    ), default='PACK')
     anchor: IntProperty(name="Anchor", default=4, min=0, max=8,
                         description="Corner, side or centre of the region the shells are placed on")
     margin: FloatProperty(name="Margin", default=0.0, min=0.0, max=.45, precision=4,
@@ -179,6 +179,10 @@ class UVW_Settings(bpy.types.PropertyGroup):
     uv_group_rectify: BoolProperty(
         name="Rectify Quad Shells", default=True,
         description="Unfold to Group turns shells made of a regular grid of quads into straight rectangles")
+    uv_group_keep_uv_cuts: BoolProperty(
+        name="Keep UV Cuts", default=True,
+        description="Preserve existing UV island borders when running Unfold to Group (like Maya/RizomUV Unfold). "
+                    "Off: merge touching faces into one shell unless separated by a red seam")
     uv_group_snap: IntProperty(
         name="Snap Divisions", default=32, min=1, max=4096,
         description="Ctrl while drawing or editing a region snaps its borders to this many steps per tile")

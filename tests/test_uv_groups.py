@@ -694,7 +694,56 @@ assert abs(pasted.spread_scale - 0.75) < 1e-5 and abs(pasted.spread_step - 0.08)
 
 # 5) ACTIVATE action switches active group cleanly (used by Unfold panel picker).
 assert group_op('ACTIVATE', group=0) == {'FINISHED'} and s.uv_group_index == 0
-print("PASS Stack, Layout X/Y/XY (Anti-Repeat, Sequential, Step, Scale) and Active Group picker", flush=True)
+
+# 6) Keep UV Cuts preserves existing UV shell boundaries without red seams, and Cut Sharp splits along sharp edges.
+bpy.ops.object.mode_set(mode='OBJECT')
+split_mesh = bpy.data.meshes.new("SplitWalls")
+split_bm = bmesh.new()
+v00 = split_bm.verts.new((0.0, 0.0, 0.0))
+v10 = split_bm.verts.new((1.0, 0.0, 0.0))
+v20 = split_bm.verts.new((2.0, 0.0, 0.0))
+v01 = split_bm.verts.new((0.0, 0.0, 2.0))
+v11 = split_bm.verts.new((1.0, 0.0, 2.0))
+v21 = split_bm.verts.new((2.0, 0.0, 2.0))
+f_a = split_bm.faces.new((v00, v10, v11, v01))
+f_b = split_bm.faces.new((v10, v20, v21, v11))
+shared_e = next(e for e in f_a.edges if e in f_b.edges)
+shared_e.smooth = False  # cyan sharp edge, NO red seam
+shared_e.seam = False
+split_bm.to_mesh(split_mesh)
+split_bm.free()
+split_obj = bpy.data.objects.new("SplitWalls", split_mesh)
+context.collection.objects.link(split_obj)
+edit(split_obj)
+bpy.ops.mesh.select_all(action='SELECT')
+# First split via UV coordinates only (no red seam): Keep UV Cuts must keep them as 2 separate shells!
+layer = bmesh.from_edit_mesh(split_obj.data).loops.layers.uv.new()
+bm_s = bmesh.from_edit_mesh(split_obj.data)
+bm_s.faces.ensure_lookup_table()
+for loop, uv in zip(bm_s.faces[0].loops, ((0, 0), (.4, 0), (.4, 1), (0, 1))):
+    loop[layer].uv = uv
+for loop, uv in zip(bm_s.faces[1].loops, ((.6, 0), (1, 0), (1, 1), (.6, 1))):
+    loop[layer].uv = uv
+bmesh.update_edit_mesh(split_obj.data)
+s.uv_group_keep_uv_cuts = True
+assert group_op('UNFOLD', group=0) == {'FINISHED'}
+assert len(meshes(context)[0].islands) == 2, "Unfold to Group welded existing UV cuts!"
+# Now weld UVs back together and verify Cut Sharp splits along the cyan sharp edge.
+bm_s = bmesh.from_edit_mesh(split_obj.data)
+bm_s.faces.ensure_lookup_table()
+layer = bm_s.loops.layers.uv.active
+for loop, uv in zip(bm_s.faces[0].loops, ((0, 0), (.5, 0), (.5, 1), (0, 1))):
+    loop[layer].uv = uv
+for loop, uv in zip(bm_s.faces[1].loops, ((.5, 0), (1, 0), (1, 1), (.5, 1))):
+    loop[layer].uv = uv
+for e in bm_s.edges:
+    e.seam = False
+bmesh.update_edit_mesh(split_obj.data)
+assert len(meshes(context)[0].islands) == 1
+assert group_op('CUT_SHARP') == {'FINISHED'}
+assert group_op('UNFOLD', group=0) == {'FINISHED'}
+assert len(meshes(context)[0].islands) == 2, "Cut Sharp did not split along cyan sharp edge!"
+print("PASS Stack, Layout X/Y/XY (Anti-Repeat, Sequential, Step, Scale), Keep UV Cuts and Cut Sharp", flush=True)
 
 # Reset Workbench Settings keeps the groups and their ids.
 count, uid = len(s.uv_groups), s.uv_group_uid

@@ -659,6 +659,15 @@ def unfold_to_group(context, group):
         raise ValueError("Select faces or a UV shell first")
     for mesh, faces in selected_meshes:
         saved_seams.append((mesh, {edge: edge.seam for face in faces for edge in face.edges}))
+        layer = mesh.bm.loops.layers.uv.active
+        if s.uv_group_keep_uv_cuts and mesh.obj.data not in without_uvs and layer is not None:
+            (u0, u1), (v0, v1) = bounds(loop[layer].uv for face in faces for loop in face.loops)
+            if u1 - u0 > 1e-5 or v1 - v0 > 1e-5:
+                for edge_key, sides in mesh.edges.items():
+                    bm_edge = sides[0].edge
+                    if (mesh.boundary(edge_key) and not bm_edge.seam
+                            and len(bm_edge.link_faces) >= 2 and all(f in faces for f in bm_edge.link_faces)):
+                        bm_edge.seam = True
         for face in faces:
             for loop in face.loops:
                 if any(other not in faces for other in loop.edge.link_faces):
@@ -667,7 +676,6 @@ def unfold_to_group(context, group):
         mesh.bm.faces.index_update()
         picked[mesh.obj.name] = {face.index for face in faces}
         # Blender's unwrap also moves UVs of faces around the selection: they are put back.
-        layer = mesh.bm.loops.layers.uv.active
         others.append((mesh, layer, [(loop, loop[layer].uv.copy()) for face in mesh.bm.faces if face not in faces
                                      for loop in face.loops]))
     failed = False
@@ -1212,6 +1220,7 @@ class UVW_OT_uv_group(bpy.types.Operator):
         ('UNASSIGN', "Remove from Groups", "The selected shells belong to no group any more"),
         ('SELECT', "Select Group", "Select the shells of the group"),
         ('PACK_ALL', "Lay Out All Groups", "Put the shells of every group into the region of their group again"),
+        ('CUT_SHARP', "Cut Sharp Edges", "Split UVs and mark seams along all cyan Sharp / hard edges on the selection"),
         ('ACTIVATE', "Set Active Group", "Make this UV group active"),
         ('COPY', "Copy Groups", "Copy all groups (regions, names, settings) to the clipboard"),
         ('PASTE', "Paste Groups", "Add the groups from the clipboard: a trim layout from another scene or file"),
@@ -1329,6 +1338,19 @@ class UVW_OT_uv_group(bpy.types.Operator):
                 tag(mesh, faces, 0)
                 mesh.flush()
             return None
+        if action == 'CUT_SHARP':
+            self.need_edit(context)
+            mode = selection_mode(context)
+            count = 0
+            for mesh in meshes(context, create=True):
+                faces = mesh.chosen_faces(mode) or set(mesh.faces)
+                sharp = {edge for face in faces for edge in face.edges if len(edge.link_faces) > 1 and not edge.smooth}
+                if sharp:
+                    count += edit.cut(mesh, sharp)
+                    mesh.flush()
+            if not count:
+                raise ValueError("No sharp (hard) edges found on the selection")
+            return f"Cut {count} sharp edge(s) into UV shells"
 
         group = active_group(context, self.group)
         index = list(groups).index(group)
@@ -1434,6 +1456,8 @@ class UVW_OT_uv_group(bpy.types.Operator):
                 raise ValueError(f"Select shells or assign shells to “{group.name}” first")
             send(context, group, shells)
             labels = {'STACK': "Stack", 'SPREAD_U': "Layout X", 'SPREAD_V': "Layout Y", 'SPREAD_UV': "Layout XY"}
+            if len(shells) == 1 and action != 'STACK':
+                return f"Only 1 UV shell → {group.name} (use Cut Sharp / Auto Seams / Cut to split into multiple shells)"
             return f"{len(shells)} shell(s) → {group.name} ({labels[action]})"
         shells = selected_shells(context)
         if not shells:
@@ -2086,6 +2110,9 @@ def draw_groups_ui(layout, context, compact=False):
     row = box_layout.row(align=True)
     row.prop(group, "orient", toggle=True)
     row.prop(s, "uv_group_rectify", text="Rectify", toggle=True)
+    row = box_layout.row(align=True)
+    row.prop(s, "uv_group_keep_uv_cuts", text="Keep UV Cuts", toggle=True)
+    group_button(row, 'CUT_SHARP', "Cut Sharp")
     box_layout.prop(group, "margin")
     grid = box_layout.column(align=True)
     grid.label(text="Place on")
