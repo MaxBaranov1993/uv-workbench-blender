@@ -183,10 +183,12 @@ class UVW_OT_paint_select(bpy.types.Operator):
         for _, mesh, item in hit_items(self.cache, self.uv_mode, point, radius_px(context), constraint, all_hits=True):
             self.painted[mesh].add(item)
 
-    def write_uv_selection(self, mode):
+    def write_uv_selection(self, context, mode):
+        s = context.scene.uv_workbench
         for mesh in self.uv_data:
             prior = self.prior[mesh]
-            painted = self.painted[mesh]
+            painted = mesh.extend_constraint(self.uv_mode, self.painted[mesh], s.selection_constraint)
+            painted = mesh.mirror_items(self.uv_mode, painted, s)
             if mode == 'TOGGLE':
                 selection = prior ^ painted
             elif mode == 'SUB':
@@ -203,7 +205,7 @@ class UVW_OT_paint_select(bpy.types.Operator):
         for i in range(1, count + 1):
             self.circle(context, start.lerp(point, i / count), mode)
         if self.uv and self.cache is not None:
-            self.write_uv_selection(mode)
+            self.write_uv_selection(context, mode)
         self.last = point.copy()
 
     def begin_stroke(self, context, event):
@@ -216,9 +218,11 @@ class UVW_OT_paint_select(bpy.types.Operator):
             self.prior_state = self.selection_state(context)
         if (not self.uv and context.mode == 'EDIT_MESH' and viewport_shells.enabled(context)
                 and self.stroke in {'SUB', 'TOGGLE'}):
-            self.shell_before = {
-                obj.name: {f.index for f in bmesh.from_edit_mesh(obj.data).faces if f.select}
-                for obj in viewport_shells.editable(context)}
+            self.shell_before = {}
+            for obj in viewport_shells.editable(context):
+                bm = bmesh.from_edit_mesh(obj.data)
+                bm.faces.index_update()
+                self.shell_before[obj.name] = {f.index for f in bm.faces if f.select}
         if self.uv:
             with context.temp_override(area=self.area, region=self.region):
                 # The native click operator cannot track which UV items already flipped during the stroke.
@@ -259,9 +263,12 @@ class UVW_OT_paint_select(bpy.types.Operator):
             before = (self.shell_before or {}).get(obj.name, set())
             if not before or layer is None:
                 continue
+            bm.faces.index_update()
             bm.faces.ensure_lookup_table()
             dropped, seen = [], set()
             for index in before:
+                if not 0 <= index < len(bm.faces):
+                    continue
                 face = bm.faces[index]
                 if not face.select and face not in seen:
                     island = viewport_shells.island_faces(face, layer)
@@ -279,6 +286,7 @@ class UVW_OT_paint_select(bpy.types.Operator):
             layer = bm.loops.layers.uv.active
             if layer is None:
                 continue
+            bm.faces.index_update()
             bm.faces.ensure_lookup_table()
             before = (self.shell_before or {}).get(obj.name, set())
             touched = self.touched.get(obj.name, set())

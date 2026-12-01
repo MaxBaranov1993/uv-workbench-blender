@@ -18,7 +18,7 @@ Maya axes are Blender's X, Z and -Y.
 from collections import defaultdict
 from math import atan2, floor, hypot, pi, sqrt
 
-from mathutils import Matrix, Vector
+from mathutils import Vector
 
 AXIS_ACTIONS = {f'PLANAR_{axis}': axis.lower() for axis in 'XYZ'}
 MAYA_ACTIONS = set(AXIS_ACTIONS) | {'PLANAR', 'BEST_PLANE', 'CYLINDER', 'SPHERE', 'AUTOMATIC'}

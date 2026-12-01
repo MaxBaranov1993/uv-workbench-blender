@@ -3,7 +3,7 @@
 bl_info = {
     "name": "UV Workbench",
     "author": "UV Workbench contributors",
-    "version": (1, 14, 0),
+    "version": (1, 14, 1),
     "blender": (5, 2, 0),
     "location": "3D View and UV Editor > Tool Header / Right Mouse / Sidebar",
     "description": "UV editing, modeling tools, and context-sensitive marking menus",
@@ -117,6 +117,7 @@ def unregister():
     interaction.end_point_edits()
     maya_keys.restore_holds()
     select_through.end_all()
+    multicut.end_all()
     pivot.unregister()
     select_guard.unregister()
     shelf.unregister()
@@ -126,7 +127,10 @@ def unregister():
     icons.unregister()
     marking._TARGETS.clear()
     for km, item in _KEYMAPS:
-        km.keymap_items.remove(item)
+        try:
+            km.keymap_items.remove(item)
+        except (RuntimeError, ReferenceError, ValueError):
+            pass
     _KEYMAPS.clear()
     bpy.context.window_manager.keyconfigs.update()
     del bpy.types.WindowManager.uv_workbench_qa

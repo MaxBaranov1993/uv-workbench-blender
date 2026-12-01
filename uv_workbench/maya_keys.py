@@ -8,7 +8,6 @@ switching it off hands each key back to Blender's own key map.
 
 import json
 
-import bmesh
 import bpy
 from bpy.props import StringProperty
 
@@ -154,14 +153,17 @@ def shading(context, mode):
 def group(context):
     """Maya Ctrl+G: put the selection under a new group transform at the world origin."""
     selected = list(context.selected_objects)
+    selected_set = set(selected)
     empty = bpy.data.objects.new("group1", None)
     empty.empty_display_size = 0.5
     collection = context.view_layer.active_layer_collection.collection
     collection.objects.link(empty)
     for obj in selected:
-        world = obj.matrix_world.copy()
-        obj.parent = empty
-        obj.matrix_world = world
+        # Preserve nested parent-child hierarchies when both parent and child are selected.
+        if obj.parent not in selected_set:
+            world = obj.matrix_world.copy()
+            obj.parent = empty
+            obj.matrix_world = world
         obj.select_set(False)
     empty.select_set(True)
     context.view_layer.objects.active = empty

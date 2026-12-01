@@ -531,6 +531,7 @@ class UVW_OT_multi_cut(bpy.types.Operator):
             return
         sh = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
         batch = batch_for_shader(sh, kind, {"pos": coords})
+        sh.bind()
         sh.uniform_float("viewportSize", gpu.state.viewport_get()[2:])
         sh.uniform_float("lineWidth", width * (bpy.context.preferences.system.ui_scale or 1.0))
         sh.uniform_float("color", color)
@@ -542,12 +543,14 @@ class UVW_OT_multi_cut(bpy.types.Operator):
         gpu.state.point_size_set(size * (bpy.context.preferences.system.ui_scale or 1.0))
         sh = gpu.shader.from_builtin('POINT_UNIFORM_COLOR')
         batch = batch_for_shader(sh, 'POINTS', {"pos": coords})
+        sh.bind()
         sh.uniform_float("color", color)
         batch.draw(sh)
 
     def draw_view(self):
         if bpy.context.region != getattr(self, 'region', None):
             return  # only the 3D View the tool works in
+        depth = gpu.state.depth_test_get()
         try:
             gpu.state.blend_set('ALPHA')
             gpu.state.depth_test_set('NONE')
@@ -583,6 +586,7 @@ class UVW_OT_multi_cut(bpy.types.Operator):
         finally:
             gpu.state.point_size_set(1.0)
             gpu.state.blend_set('NONE')
+            gpu.state.depth_test_set(depth)
 
     def draw_text(self):
         if bpy.context.region != getattr(self, 'region', None):
@@ -600,6 +604,15 @@ class UVW_OT_multi_cut(bpy.types.Operator):
         elif not self.points:
             blf.color(0, .8, .8, .8, .9)
             blf.draw(0, "Ctrl: edge loop")
+
+
+def end_all():
+    for operator in tuple(_RUNNING):
+        try:
+            operator.finish(bpy.context)
+        except (ReferenceError, AttributeError):
+            pass
+    _RUNNING.clear()
 
 
 classes = (UVW_OT_multi_cut,)

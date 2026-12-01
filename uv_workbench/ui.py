@@ -146,9 +146,10 @@ class UVW_PT_soft(UVW_PT_base, bpy.types.Panel):
         col.prop(s, "soft_space")
         col.prop(s, "soft_radius")
         col.prop(s, "soft_curve")
-        if s.soft_curve == 'CUSTOM' and s.curve_tree:
-            col.template_curve_mapping(s.curve_tree.nodes[0], "mapping")
-        if s.curve_tree is None:
+        curve_node = s.soft_curve_node
+        if s.soft_curve == 'CUSTOM' and curve_node is not None:
+            col.template_curve_mapping(curve_node, "mapping")
+        if curve_node is None:
             button(col, 'CURVE_RESET', "Edit Curve", arg=1)
         button(col, 'CURVE_RESET')
 

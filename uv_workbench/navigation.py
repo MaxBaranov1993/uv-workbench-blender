@@ -56,13 +56,18 @@ def frame_view(context, operation):
     selected = operation in {'SELECTED', 'SELECTED_VIEWS'}
     all_views = operation.endswith('_VIEWS')
     op = bpy.ops.view3d.view_selected if selected else bpy.ops.view3d.view_all
-    areas = [a for a in context.screen.areas if a.type == 'VIEW_3D'] if all_views else [context.area]
+    if all_views:
+        manager = context.window_manager
+        targets = [(window, area) for window in (manager.windows if manager else ())
+                   if window.screen for area in window.screen.areas if area.type == 'VIEW_3D']
+    else:
+        targets = [(context.window, context.area)]
     changed = False
-    for area in areas:
+    for window, area in targets:
         region = context.region if area == context.area else window_region(area)
         if region is None:
             continue
-        with context.temp_override(area=area, region=region):
+        with context.temp_override(window=window, area=area, region=region):
             if op.poll() and 'FINISHED' in op(use_all_regions=all_views):
                 changed = True
     return {'FINISHED'} if changed else {'CANCELLED'}
@@ -92,7 +97,8 @@ def uv_faces_to_keep(context, meshes):
     return keep
 
 
-def restore_visibility(meshes):
+def restore_visibility(context, meshes):
+    sync = context.tool_settings.use_uv_select_sync
     for mesh, bm in meshes:
         changed = False
         for seq in domains(bm):
@@ -109,13 +115,15 @@ def restore_visibility(meshes):
             changed = True
         if changed:
             bm.select_flush_mode()
+            if sync and bm.loops.layers.uv.active is not None:
+                bm.uv_select_sync_from_mesh()
             bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=False)
 
 
 def isolate_mesh(context, uv):
     meshes = editable_meshes(context)
     if isolation_active(meshes):
-        restore_visibility(meshes)
+        restore_visibility(context, meshes)
         return {'FINISHED'}
     keep = uv_faces_to_keep(context, meshes) if uv else {}
     has_selection = any(selection for selection, _ in keep.values()) if uv else any(

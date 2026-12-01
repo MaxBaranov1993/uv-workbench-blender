@@ -28,7 +28,7 @@ from gpu_extras.batch import batch_for_shader
 from mathutils import Vector
 
 from . import command, edit
-from .topology import EPSILON, bounds, connected, meshes, native_uv, selection_mode, set_mode, window_region
+from .topology import EPSILON, bounds, connected, meshes, native_uv, selection_mode, window_region
 
 MIN_REGION = 1e-4  # UVs are single precision: a smaller region would collapse the shells put into it
 LAYER = "uvw_group"  # face attribute: the uid of the UV group the face belongs to (0: none)
@@ -437,10 +437,14 @@ def unfold_to_group(context, group):
     as with Create UV Shell, so later unfolds keep the new shell."""
     s = context.scene.uv_workbench
     check_region(group)  # before anything is cut or unfolded
-    ensure_layers(context)
     mode = selection_mode(context)
-    picked, others = {}, []
-    for mesh in meshes(context, create=True):
+    # Check selection and create missing UV maps only on meshes that actually have selected faces.
+    without_uvs = {obj.data for obj in context.objects_in_mode_unique_data
+                   if obj.type == 'MESH' and not obj.data.uv_layers}
+    candidates = meshes(context, create=True)
+    picked, others, saved_seams = {}, [], []
+    selected_meshes = []
+    for mesh in candidates:
         if mode in {'FACE', 'ISLAND'}:
             faces = mesh.chosen_faces(mode)
         else:
@@ -448,7 +452,15 @@ def unfold_to_group(context, group):
             nodes = mesh.chosen_nodes(mode)
             faces = {face for face in mesh.faces if all(mesh.node[loop] in nodes for loop in face.loops)}
         if not faces:
+            if mesh.obj.data in without_uvs and mesh.bm.loops.layers.uv.active is not None:
+                mesh.bm.loops.layers.uv.remove(mesh.bm.loops.layers.uv.active)
+                bmesh.update_edit_mesh(mesh.obj.data)
             continue
+        selected_meshes.append((mesh, faces))
+    if not selected_meshes:
+        raise ValueError("Select faces or a UV shell first")
+    for mesh, faces in selected_meshes:
+        saved_seams.append((mesh, {edge: edge.seam for face in faces for edge in face.edges}))
         for face in faces:
             for loop in face.loops:
                 if any(other not in faces for other in loop.edge.link_faces):
@@ -458,18 +470,26 @@ def unfold_to_group(context, group):
         picked[mesh.obj.name] = {face.index for face in faces}
         # Blender's unwrap also moves UVs of faces around the selection: they are put back.
         layer = mesh.bm.loops.layers.uv.active
-        others.append((layer, [(loop, loop[layer].uv.copy()) for face in mesh.bm.faces if face not in faces
-                               for loop in face.loops]))
-    if not picked:
-        raise ValueError("Select faces or a UV shell first")
+        others.append((mesh, layer, [(loop, loop[layer].uv.copy()) for face in mesh.bm.faces if face not in faces
+                                     for loop in face.loops]))
+    failed = False
     try:
         with native_faces(context, picked):
             native_uv(context, 'unwrap', method=s.unfold_method, iterations=s.iterations, no_flip=True,
                       use_original_bounds=False, margin_method='FRACTION', margin=.01)
+    except Exception:
+        failed = True
+        for mesh, seams in saved_seams:
+            for edge, was_seam in seams.items():
+                edge.seam = was_seam
+        raise
     finally:
-        for layer, loops in others:
+        for mesh, layer, loops in others:
             for loop, uv in loops:
                 loop[layer].uv = uv
+            if failed:
+                bmesh.update_edit_mesh(mesh.obj.data, loop_triangles=False, destructive=False)
+    ensure_layers(context)
     shells = shells_of_faces(meshes(context, include_unselected=True), picked)
     if not shells:
         raise ValueError("The selection has no mapped faces")
@@ -528,6 +548,8 @@ def draw_groups():
         return
     scale = (context.preferences.system.ui_scale or 1.0) if context.preferences else 1.0
     shader = gpu.shader.from_builtin('UNIFORM_COLOR')
+    depth = gpu.state.depth_test_get()
+    gpu.state.depth_test_set('NONE')
     gpu.state.blend_set('ALPHA')
     shader.bind()
     font = 0
@@ -559,6 +581,7 @@ def draw_groups():
     finally:
         gpu.state.line_width_set(1.0)
         gpu.state.blend_set('NONE')
+        gpu.state.depth_test_set(depth)
 
 
 # ------------------------------------------------------------------ operators
@@ -635,9 +658,12 @@ class UVW_OT_uv_group(bpy.types.Operator):
                 tools.use_uv_select_sync = synced
         if message:
             self.report({'INFO'}, message)
-        for area in (context.screen.areas if context.screen else ()):
-            if area.type in {'IMAGE_EDITOR', 'VIEW_3D'}:
-                area.tag_redraw()
+        manager = context.window_manager
+        for window in (manager.windows if manager else ()):
+            screen = window.screen
+            for area in (screen.areas if screen else ()):
+                if area.type in {'IMAGE_EDITOR', 'VIEW_3D'}:
+                    area.tag_redraw()
         return {'FINISHED'}
 
     def need_edit(self, context):
@@ -749,7 +775,18 @@ class UVW_OT_uv_group(bpy.types.Operator):
             count, straightened = unfold_to_group(context, group)
             return f"{count} shell(s) → {group.name}" + (f" ({straightened} rectified)" if straightened else "")
         if action == 'SELECT':
-            if not context.tool_settings.use_uv_select_sync:
+            sync = context.tool_settings.use_uv_select_sync
+            mode = selection_mode(context)
+            prior_visible = {}
+            if self.extend and not sync:
+                # Capture only what is currently visible before revealing new group faces.
+                for mesh in meshes(context):
+                    mesh.bm.faces.index_update()
+                    prior_visible[mesh.obj.name] = {
+                        (loop.face.index, i) for face in mesh.faces for i, loop in enumerate(face.loops)
+                        if loop.uv_select_vert
+                    }
+            if not sync:
                 # With UV Sync off the UV Editor shows selected mesh faces only: the members become visible.
                 for mesh in meshes(context, include_unselected=True):
                     shown = False
@@ -762,14 +799,21 @@ class UVW_OT_uv_group(bpy.types.Operator):
                         mesh.bm.select_flush_mode()
                         bmesh.update_edit_mesh(mesh.obj.data, loop_triangles=False, destructive=False)
             data = meshes(context, include_unselected=True)
-            mode = selection_mode(context)
             found = 0
             for mesh in data:
                 wanted = set(members(mesh, group.uid))
                 found += len(wanted)
                 items = mesh.convert('ISLAND', mode, wanted)
                 if self.extend:
-                    items = set(items) | mesh.selected(mode)
+                    if sync:
+                        items = set(items) | mesh.selected(mode)
+                    else:
+                        mesh.bm.faces.index_update()
+                        kept = prior_visible.get(mesh.obj.name, set())
+                        prior_nodes = {mesh.node[loop] for face in mesh.faces
+                                       for i, loop in enumerate(face.loops) if (face.index, i) in kept}
+                        items = set(items) | {item for item in mesh.items(mode)
+                                              if all(n in prior_nodes for n in mesh.item_nodes(mode, item))}
                 mesh.write_selection(mode, items)
             if not found:
                 raise ValueError(f"No shell belongs to “{group.name}”")
@@ -907,7 +951,10 @@ class UVW_OT_uv_group_draw(bpy.types.Operator):
                 if rect[2] - rect[0] <= 1e-5 or rect[3] - rect[1] <= 1e-5:
                     return {'CANCELLED'}
                 if self.replace:
-                    group = active_group(context)
+                    try:
+                        group = active_group(context)
+                    except ValueError as error:
+                        return report_error(self, error)
                     group.u_min, group.v_min, group.u_max, group.v_max = rect
                 else:
                     add_group(context, rect)

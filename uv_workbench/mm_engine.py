@@ -301,6 +301,7 @@ class Session:
         self.left_edge, self.right_edge = self.bounds[0], self.bounds[2]
         self.font = 0
         self._rings = {}
+        self._widths = {}
         self.back_item = Item("Back")
         self.compact_owner = None
         self.mouse = center.copy()
@@ -355,23 +356,40 @@ class Session:
 
     # -- geometry ------------------------------------------------------------
     def relocate(self, menu, center):
-        """Nearest centre (on a coarse grid over the editor) where ring and list both fit cleanly."""
+        """Nearest centre where ring and list both fit cleanly."""
         s = self.scale
         x0, y0, x1, y1 = self.bounds
-        step = 24 * s
+        ring_boxes = self.ring_boxes(menu, Vector((0, 0)))
+        if ring_boxes:
+            ring = union(ring_boxes.values())
+            min_x, max_x = x0 - ring.x, x1 - (ring.x + ring.w)
+            min_y, max_y = y0 - ring.y, y1 - (ring.y + ring.h)
+            if min_x <= max_x and min_y <= max_y:
+                clamped = Vector((min(max(center.x, min_x), max_x), min(max(center.y, min_y), max_y)))
+                level = Level(self, menu, center=clamped)
+                if level.clean:
+                    return level
+        step = max(24 * s, (x1 - x0) / 28, (y1 - y0) / 28)
         points = [Vector((x0 + step * i, y0 + step * j))
                   for i in range(1, int((x1 - x0) / step)) for j in range(1, int((y1 - y0) / step))]
         points.sort(key=lambda p: (p - center).length_squared)
         for point in points:
+            if ring_boxes:
+                if not all(x0 <= point.x + b.x and point.x + b.x + b.w <= x1
+                           and y0 <= point.y + b.y and point.y + b.y + b.h <= y1
+                           for b in ring_boxes.values()):
+                    continue
             level = Level(self, menu, center=point)
-            if level.clean and all(x0 <= b.x and b.x + b.w <= x1 and y0 <= b.y and b.y + b.h <= y1
-                                   for b in level.boxes.values()):
+            if level.clean:
                 return level
         return None
 
     def text_width(self, text):
-        blf.size(self.font, 12 * self.scale)
-        return blf.dimensions(self.font, text)[0]
+        width = self._widths.get(text)
+        if width is None:
+            blf.size(self.font, 12 * self.scale)
+            width = self._widths[text] = blf.dimensions(self.font, text)[0]
+        return width
 
     def ring_boxes(self, menu, center):
         if not menu.radial:

@@ -159,6 +159,20 @@ def choose(context, data, mode, action):
         clear_order(context)
 
 
+def _reveal_unsynced_faces(context, mesh, faces):
+    """When UV Sync is off, newly selected UV faces must also be selected in 3D to appear in the UV Editor."""
+    if context.tool_settings.use_uv_select_sync:
+        return
+    changed = False
+    for face in faces:
+        if not face.select and not face.hide:
+            face.select_set(True)
+            changed = True
+    if changed:
+        mesh.bm.select_flush_mode()
+        bmesh.update_edit_mesh(mesh.obj.data, loop_triangles=False, destructive=False)
+
+
 def choose_type(context, data, mode, action):
     if action == 'SELECT_SIMILAR':
         # RizomUV Select Similar: the shells with the shape (topology and edge lengths) of the selected ones.
@@ -178,17 +192,29 @@ def choose_type(context, data, mode, action):
         for m in everything:
             shells = {i for i in range(len(m.islands)) if edit.shape_signature(m, i, s.stack_tolerance) in wanted}
             found += len(shells)
+            if shells:
+                _reveal_unsynced_faces(context, m, [f for i in shells for f in m.islands[i][0]])
             m.write_selection(mode, m.convert('ISLAND', mode, shells))
         clear_order(context)
         return f"{found} similar shell(s)"
     if action == 'SELECT_FLAT':
         s = context.scene.uv_workbench
-        everything = meshes(context, include_unselected=True)
-        picked = {m: m.chosen_faces(mode) for m in everything}
-        if not any(picked.values()):
+        seeds = {}
+        for m in data:
+            m.bm.faces.index_update()
+            faces = m.chosen_faces(mode)
+            if faces:
+                seeds[m.obj.name] = {face.index for face in faces}
+        if not seeds:
             raise ValueError("Select a face to start from")
-        for m, faces in picked.items():
-            m.write_selection(mode, m.convert('FACE', mode, edit.flat_region(m, faces, s.wand_angle)))
+        everything = meshes(context, include_unselected=True)
+        for m in everything:
+            m.bm.faces.index_update()
+            start = {face for face in m.faces if face.index in seeds.get(m.obj.name, ())}
+            region = edit.flat_region(m, start, s.wand_angle) if start else set()
+            if region:
+                _reveal_unsynced_faces(context, m, region)
+            m.write_selection(mode, m.convert('FACE', mode, region))
         clear_order(context)
         return None
     if action == 'UNMAPPED':
@@ -229,25 +255,6 @@ def choose_type(context, data, mode, action):
             items = m.extend_constraint(mode, set(m.items(mode)), constraint)
             m.write_selection(mode, items)
     clear_order(context)
-
-
-def run_with_faces(context, data, mode, action, **options):
-    """Give Blender UV solvers their expected face selection; restore the editor selection."""
-    selected = {m: m.selected(mode) for m in data}
-    faces = {m: m.chosen_faces(mode) for m in data}
-    original_island = context.tool_settings.use_uv_select_island
-    if not any(faces.values()):
-        raise ValueError("Select at least one mapped face")
-    set_mode(context, 'FACE')
-    try:
-        for m, f in faces.items():
-            m.write_selection('FACE', f)
-        return native_uv(context, action, **options)
-    finally:
-        set_mode(context, mode)
-        context.tool_settings.use_uv_select_island = original_island
-        for m, items in selected.items():
-            m.write_selection(mode, items)
 
 
 def unfold(context, data, mode, axis=None):
@@ -470,20 +477,27 @@ def cut_sew(context, data, mode, action):
 def toggle_checker(context):
     s = context.scene.uv_workbench
     space = context.space_data
+    if space is None or space.type != 'IMAGE_EDITOR':
+        area = uv_area(context)
+        space = area.spaces.active if area else None
+    if space is None or space.type != 'IMAGE_EDITOR':
+        raise ValueError("Open the UV Editor")
     if not s.display_checker:
         s.display_checker = bpy.data.images.new("UV Workbench Checker", width=1024, height=1024)
         s.display_checker.generated_type = 'COLOR_GRID'
     key = space.as_pointer()
     if space.image == s.display_checker:
-        space.image = bpy.data.images.get(_LAST_IMAGE.pop(key, ''))
+        uid = _LAST_IMAGE.pop(key, None)
+        space.image = next((i for i in bpy.data.images if i.session_uid == uid), None)
     else:
-        _LAST_IMAGE[key] = space.image.name if space.image else ''
+        _LAST_IMAGE[key] = space.image.session_uid if space.image else None
         space.image = s.display_checker
 
 
 def make_curve(settings):
     if settings.curve_tree is None:
         settings.curve_tree = bpy.data.node_groups.new("UV Workbench Soft Selection", 'ShaderNodeTree')
+    if settings.soft_curve_node is None:
         settings.curve_tree.nodes.new('ShaderNodeFloatCurve')
     return settings.soft_mapping
 
@@ -498,6 +512,11 @@ def run(context, action, arg=0, x=0.0, y=0.0):
             # the 3D cursor for now: neither is a setting to reset.
             if not key.startswith(('uv_group', 'pivot3d_')):
                 del s[key]
+        from . import maya_keys, pivot, settings as settings_mod
+        maya_keys.hotkeys_changed(s)
+        pivot.pin_changed(s, context)
+        settings_mod.update_shelf(s, context)
+        settings_mod.redraw_uv_editors(s, context)
         return
     if action == 'CURVE_RESET':
         mapping = make_curve(s)
@@ -820,9 +839,10 @@ class UVW_OT_command(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return edit_poll(context) or bool(context.mode == 'OBJECT' and context.area
-                                         and context.area.type == 'VIEW_3D' and context.active_object
-                                         and context.active_object.type == 'MESH')
+        return edit_poll(context) or bool(
+            context.mode == 'OBJECT' and context.area and context.area.type == 'VIEW_3D'
+            and ((context.active_object and context.active_object.type == 'MESH')
+                 or any(o.type == 'MESH' for o in context.selected_objects)))
 
     @classmethod
     def description(cls, context, properties):

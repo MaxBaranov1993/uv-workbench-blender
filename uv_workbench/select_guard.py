@@ -92,3 +92,4 @@ def unregister():
         bpy.app.handlers.load_post.remove(on_load)
     if on_depsgraph in bpy.app.handlers.depsgraph_update_post:
         bpy.app.handlers.depsgraph_update_post.remove(on_depsgraph)
+    _STATE.update(last=None, pending=False)

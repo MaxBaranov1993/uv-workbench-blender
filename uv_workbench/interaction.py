@@ -58,11 +58,17 @@ def hit_items(cache, mode, point, radius, constraint='OFF', all_hits=False):
                 distance = 0 if polygon_contains(point, points) else min(
                     segment_distance(point, a, b) for a, b in zip(points, points[1:] + points[:1]))
             elif mode == 'ISLAND':
-                distance = min(segment_distance(point, by_node[a], by_node[b])
-                               for face in mesh.islands[item][0] for a, b in mesh.face_edges[face])
+                xs = [p.x for p in points]
+                ys = [p.y for p in points]
+                if not (min(xs) - radius <= point.x <= max(xs) + radius
+                        and min(ys) - radius <= point.y <= max(ys) + radius):
+                    continue
                 if any(polygon_contains(point, [by_node[mesh.node[l]] for l in f.loops])
                        for f in mesh.islands[item][0]):
                     distance = 0
+                else:
+                    distance = min(segment_distance(point, by_node[a], by_node[b])
+                                   for face in mesh.islands[item][0] for a, b in mesh.face_edges[face])
             else:
                 distance = min((point - co).length for co in points)
             if distance <= radius:
@@ -118,6 +124,20 @@ def visible_faces(context):
     return total
 
 
+_ACTIVE_TOOLS = []
+
+
+def _select_operation(event, paint=False):
+    """Maya selection modifiers: Ctrl+Shift adds, Ctrl removes, Shift toggles."""
+    if event.ctrl and event.shift:
+        return 'ADD'
+    if event.ctrl:
+        return 'REMOVE'
+    if event.shift:
+        return 'TOGGLE'
+    return 'ADD' if paint else 'REPLACE'
+
+
 class UVW_OT_mouse_select(bpy.types.Operator):
     bl_idname = "uv_workbench.mouse_select"
     bl_label = "UV Workbench Select"
@@ -136,7 +156,9 @@ class UVW_OT_mouse_select(bpy.types.Operator):
             return {'PASS_THROUGH'}
         if context.window_manager.uv_workbench_tool_running:
             return {'PASS_THROUGH'}
+        self.area = context.area
         self.region = context.region
+        self.handle = None
         self.native = (s.selection_constraint == 'OFF' and s.symmetry == 'OFF'
                        and visible_faces(context) > NATIVE_FACE_LIMIT)
         if self.native:
@@ -144,8 +166,9 @@ class UVW_OT_mouse_select(bpy.types.Operator):
                 return {'PASS_THROUGH'}
             self.start = self.end = mouse_point(self.region, event)
             self.paint = self.tweak = False
-            self.operation = 'REMOVE' if event.ctrl else 'ADD' if event.shift else 'REPLACE'
+            self.operation = _select_operation(event)
             self.handle = bpy.types.SpaceImageEditor.draw_handler_add(self.draw_overlay, (), 'WINDOW', 'POST_PIXEL')
+            _ACTIVE_TOOLS.append(self)
             context.window_manager.modal_handler_add(self)
             return {'RUNNING_MODAL'}
         self.data = meshes(context)
@@ -158,7 +181,7 @@ class UVW_OT_mouse_select(bpy.types.Operator):
         self.prior = {m: m.selected(self.mode) for m in self.data}
         self.paint = s.mouse_mode == 'DRAG'
         self.tweak = self.button == 'MIDDLEMOUSE'
-        self.operation = 'REMOVE' if event.ctrl else 'ADD' if event.shift or self.paint else 'REPLACE'
+        self.operation = _select_operation(event, paint=self.paint)
         self.painted = defaultdict(set)
         if self.tweak:
             hits = hit_items(self.cache, self.mode, self.start, 12, s.selection_constraint)
@@ -174,6 +197,7 @@ class UVW_OT_mouse_select(bpy.types.Operator):
             self.handle = bpy.types.SpaceImageEditor.draw_handler_add(self.draw_overlay, (), 'WINDOW', 'POST_PIXEL')
             if self.paint:
                 self.paint_at(context, self.start)
+        _ACTIVE_TOOLS.append(self)
         context.window_manager.modal_handler_add(self)
         return {'RUNNING_MODAL'}
 
@@ -186,9 +210,14 @@ class UVW_OT_mouse_select(bpy.types.Operator):
         shader = gpu.shader.from_builtin('UNIFORM_COLOR')
         batch = batch_for_shader(shader, 'LINE_STRIP',
                                  {'pos': [a, (a.x, b.y), b, (b.x, a.y), a]})
-        shader.bind()
-        shader.uniform_float("color", (.55, .83, 1.0, 1.0))
-        batch.draw(shader)
+        depth = gpu.state.depth_test_get()
+        gpu.state.depth_test_set('NONE')
+        try:
+            shader.bind()
+            shader.uniform_float("color", (.55, .83, 1.0, 1.0))
+            batch.draw(shader)
+        finally:
+            gpu.state.depth_test_set(depth)
 
     def update_selection(self, context, picked):
         s = context.scene.uv_workbench
@@ -199,6 +228,8 @@ class UVW_OT_mouse_select(bpy.types.Operator):
                 result = current
             elif self.operation == 'ADD':
                 result = self.prior[m] | current
+            elif self.operation == 'TOGGLE':
+                result = self.prior[m] ^ current
             else:
                 result = self.prior[m] - current
             m.write_selection(self.mode, result)
@@ -216,30 +247,43 @@ class UVW_OT_mouse_select(bpy.types.Operator):
     def native_select(self, point):
         if (point - self.start).length < 5:
             location = self.region.view2d.region_to_view(*point)
-            bpy.ops.uv.select(extend=self.operation == 'ADD', deselect=self.operation == 'REMOVE',
+            bpy.ops.uv.select(extend=self.operation in {'ADD', 'TOGGLE'},
+                              deselect=self.operation == 'REMOVE',
+                              toggle=self.operation == 'TOGGLE',
                               deselect_all=self.operation == 'REPLACE', location=location)
         else:
             x0, x1 = sorted((int(self.start.x), int(point.x)))
             y0, y1 = sorted((int(self.start.y), int(point.y)))
             bpy.ops.uv.select_box(xmin=x0, xmax=x1, ymin=y0, ymax=y1, wait_for_input=False,
-                                  mode={'REPLACE': 'SET', 'ADD': 'ADD', 'REMOVE': 'SUB'}[self.operation])
+                                  mode={'REPLACE': 'SET', 'ADD': 'ADD', 'REMOVE': 'SUB', 'TOGGLE': 'XOR'}[self.operation])
 
     def finish(self, context, cancelled=False):
-        if getattr(self, "native", False):
+        if self in _ACTIVE_TOOLS:
+            _ACTIVE_TOOLS.remove(self)
+        if getattr(self, "handle", None) is not None:
             bpy.types.SpaceImageEditor.draw_handler_remove(self.handle, 'WINDOW')
-            context.area.tag_redraw()
-            return {'CANCELLED'} if cancelled else {'FINISHED'}
-        if self.tweak and cancelled:
-            for m, nodes in self.original.items():
-                for n, co in nodes.items():
-                    m.set_coords(n, co, pins=False)
-        if cancelled:
-            for m, items in self.prior.items():
-                m.write_selection(self.mode, items)
-        if hasattr(self, "handle"):
-            bpy.types.SpaceImageEditor.draw_handler_remove(self.handle, 'WINDOW')
-        context.area.tag_redraw()
+            self.handle = None
+        if not getattr(self, "native", False):
+            try:
+                if self.tweak and cancelled:
+                    for m, nodes in self.original.items():
+                        for n, co in nodes.items():
+                            m.set_coords(n, co, pins=False)
+                if cancelled:
+                    for m, items in self.prior.items():
+                        m.write_selection(self.mode, items)
+            except ReferenceError:
+                pass
+        try:
+            area = context.area if context is not None and context.area else getattr(self, "area", None)
+            if area is not None:
+                area.tag_redraw()
+        except ReferenceError:
+            pass
         return {'CANCELLED'} if cancelled else {'FINISHED'}
+
+    def cancel(self, context):
+        self.finish(context, True)
 
     def modal(self, context, event):
         if event.type == 'ESC':
@@ -342,6 +386,12 @@ def anchor_undo_handlers():
 def end_point_edits():
     for operator in tuple(_POINT_EDITS.values()):
         operator.cancel(bpy.context)
+    for operator in tuple(_ACTIVE_TOOLS):
+        try:
+            operator.cancel(bpy.context)
+        except (ReferenceError, AttributeError):
+            pass
+    _ACTIVE_TOOLS.clear()
     for callbacks, callback in anchor_undo_handlers():
         if callback in callbacks:
             callbacks.remove(callback)
@@ -557,7 +607,13 @@ class UVW_OT_tool(bpy.types.Operator):
         self.last = None
         self.handle_index = None
         self.seen_edges = set()
+        self.sym_pairs = {}
+        self.manager = context.window_manager
         self.cache = screen_cache(self.data, self.region)
+        if self.tool == 'MIRROR':
+            mapping = s.symmetry if s.symmetry != 'OFF' else s.sym_uv_axis
+            self.sym_pairs = {m: m.symmetry_pairs(mapping, s.topo_axis, s.sym_center, s.sym_tolerance)
+                              for m in self.data}
         if self.tool == 'LATTICE':
             selected = {m: m.chosen_nodes(mode) for m in self.data}
             coords = [m.coords(n) for m, nodes in selected.items() for n in nodes]
@@ -572,8 +628,9 @@ class UVW_OT_tool(bpy.types.Operator):
                             for v in range(s.lattice_v) for u in range(s.lattice_u)]
             self.base_lattice = [co.copy() for co in self.lattice]
         self.handle = bpy.types.SpaceImageEditor.draw_handler_add(self.draw_overlay, (), 'WINDOW', 'POST_PIXEL')
-        context.window_manager.uv_workbench_tool_running = True
-        context.window_manager.modal_handler_add(self)
+        _ACTIVE_TOOLS.append(self)
+        self.manager.uv_workbench_tool_running = True
+        self.manager.modal_handler_add(self)
         self.area.header_text_set(f"{TOOL_NAMES[self.tool]}  •  Drag in the UV Editor  •  Enter: finish  •  Esc: cancel")
         self.area.tag_redraw()
         return {'RUNNING_MODAL'}
@@ -583,25 +640,33 @@ class UVW_OT_tool(bpy.types.Operator):
             return
         from math import cos, sin, tau
         shader = gpu.shader.from_builtin('UNIFORM_COLOR')
-        shader.bind()
-        shader.uniform_float("color", (.52, .83, 1., 1.))
-        if self.tool == 'LATTICE':
-            coords = [self.region.view2d.view_to_region(*co, clip=False) for co in self.lattice]
-            u, v = self.lattice_shape
-            for group in [[coords[j * u + i] for i in range(u)] for j in range(v)] + [
-                    [coords[j * u + i] for j in range(v)] for i in range(u)]:
-                batch_for_shader(shader, 'LINE_STRIP', {'pos': group}).draw(shader)
-            gpu.state.point_size_set(8)
-            batch_for_shader(shader, 'POINTS', {'pos': coords}).draw(shader)
+        depth = gpu.state.depth_test_get()
+        gpu.state.depth_test_set('NONE')
+        try:
+            shader.bind()
+            shader.uniform_float("color", (.52, .83, 1., 1.))
+            if self.tool == 'LATTICE':
+                coords = [self.region.view2d.view_to_region(*co, clip=False) for co in self.lattice]
+                u, v = self.lattice_shape
+                for group in [[coords[j * u + i] for i in range(u)] for j in range(v)] + [
+                        [coords[j * u + i] for j in range(v)] for i in range(u)]:
+                    batch_for_shader(shader, 'LINE_STRIP', {'pos': group}).draw(shader)
+                gpu.state.point_size_set(8)
+                batch_for_shader(shader, 'POINTS', {'pos': coords}).draw(shader)
+                gpu.state.point_size_set(1)
+            elif self.tool == 'PIVOT':
+                xy = Vector(self.region.view2d.view_to_region(*bpy.context.scene.uv_workbench.pivot_uv, clip=False))
+                lines = [xy + Vector(v) for v in ((-12, 0), (12, 0), (0, -12), (0, 12))]
+                batch_for_shader(shader, 'LINES', {'pos': lines}).draw(shader)
+            elif self.point is not None:
+                radius = bpy.context.scene.uv_workbench.brush_radius
+                ring = [self.point + radius * Vector((cos(i * tau / 48), sin(i * tau / 48))) for i in range(49)]
+                batch_for_shader(shader, 'LINE_STRIP', {'pos': ring}).draw(shader)
+        except ReferenceError:
+            pass
+        finally:
             gpu.state.point_size_set(1)
-        elif self.tool == 'PIVOT':
-            xy = Vector(self.region.view2d.view_to_region(*bpy.context.scene.uv_workbench.pivot_uv, clip=False))
-            lines = [xy + Vector(v) for v in ((-12, 0), (12, 0), (0, -12), (0, 12))]
-            batch_for_shader(shader, 'LINES', {'pos': lines}).draw(shader)
-        elif self.point is not None:
-            radius = bpy.context.scene.uv_workbench.brush_radius
-            ring = [self.point + radius * Vector((cos(i * tau / 48), sin(i * tau / 48))) for i in range(49)]
-            batch_for_shader(shader, 'LINE_STRIP', {'pos': ring}).draw(shader)
+            gpu.state.depth_test_set(depth)
 
     def redraw_lattice(self):
         u, v = self.lattice_shape
@@ -643,7 +708,7 @@ class UVW_OT_tool(bpy.types.Operator):
             weights = {n: (1.0 - (screen[n] - point).length / s.brush_radius) * s.brush_strength
                        for n in self.scope[m] if (screen[n] - point).length < s.brush_radius}
             if self.tool == 'MIRROR':
-                edit.symmetrize(m, weights.keys(), s)
+                edit.symmetrize(m, weights.keys(), s, pairs=self.sym_pairs.get(m))
                 m.flush()
                 continue
             if not weights:
@@ -679,27 +744,50 @@ class UVW_OT_tool(bpy.types.Operator):
             m.flush()
 
     def finish(self, context, cancelled):
-        if cancelled:
-            if self.tool == 'PIVOT':
-                s = context.scene.uv_workbench
-                space = self.area.spaces.active
-                (s.pivot_manual, s.pivot_uv, s.pivot_anchor, s.custom_anchor_active, s.custom_anchor_uv,
-                 space.cursor_location, space.pivot_point) = self.saved_pivot
-            for m, (loops, seams) in self.original.items():
-                for l, (co, pinned) in loops.items():
-                    l[m.layer].uv, l[m.layer].pin_uv = co, pinned
-                for edge, seam in seams.items():
-                    edge.seam = seam
-                m.flush()
-        elif self.tool == 'PIVOT':
-            context.scene.update_tag()
-        bpy.types.SpaceImageEditor.draw_handler_remove(self.handle, 'WINDOW')
-        context.window_manager.uv_workbench_tool_running = False
-        self.area.header_text_set(None)
-        self.area.tag_redraw()
+        if self in _ACTIVE_TOOLS:
+            _ACTIVE_TOOLS.remove(self)
+        try:
+            if cancelled:
+                if self.tool == 'PIVOT':
+                    s = context.scene.uv_workbench
+                    space = self.area.spaces.active
+                    (s.pivot_manual, s.pivot_uv, s.pivot_anchor, s.custom_anchor_active, s.custom_anchor_uv,
+                     space.cursor_location, space.pivot_point) = self.saved_pivot
+                for m, (loops, seams) in self.original.items():
+                    for l, (co, pinned) in loops.items():
+                        l[m.layer].uv, l[m.layer].pin_uv = co, pinned
+                    for edge, seam in seams.items():
+                        edge.seam = seam
+                    m.flush()
+            elif self.tool == 'PIVOT':
+                context.scene.update_tag()
+        except (ReferenceError, AttributeError):
+            pass
+        if getattr(self, "handle", None) is not None:
+            bpy.types.SpaceImageEditor.draw_handler_remove(self.handle, 'WINDOW')
+            self.handle = None
+        try:
+            self.manager.uv_workbench_tool_running = False
+        except (ReferenceError, AttributeError):
+            pass
+        try:
+            self.area.header_text_set(None)
+            self.area.tag_redraw()
+        except ReferenceError:
+            pass
         return {'CANCELLED'} if cancelled else {'FINISHED'}
 
+    def cancel(self, context):
+        self.finish(context, True)
+
     def modal(self, context, event):
+        if context.mode != 'EDIT_MESH' or event.type == 'WINDOW_DEACTIVATE':
+            return self.finish(context, True)
+        try:
+            if self.area.ui_type != 'UV':
+                return self.finish(context, True)
+        except ReferenceError:
+            return self.finish(context, True)
         if event.type in {'RET', 'NUMPAD_ENTER', 'ESC', 'RIGHTMOUSE'} and event.value == 'PRESS':
             return self.finish(context, event.type in {'ESC', 'RIGHTMOUSE'})
         point = mouse_point(self.region, event)

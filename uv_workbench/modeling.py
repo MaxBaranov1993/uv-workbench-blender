@@ -291,7 +291,8 @@ class UVW_OT_target_weld(bpy.types.Operator):
                           and (a := e.verts[0]) in screen and (b := e.verts[1]) in screen)
         else:
             candidates = (((co - point).length, v, world[v]) for v, co in screen.items())
-        nearest = sorted((item for item in candidates if item[0] <= 20),
+        scale = (context.preferences.system.ui_scale or 1.0) if context.preferences else 1.0
+        nearest = sorted((item for item in candidates if item[0] <= 20 * scale),
                          key=lambda item: (item[0], -(self.view.view_matrix @ item[2]).z))
         if not nearest:
             return None
@@ -315,16 +316,33 @@ class UVW_OT_target_weld(bpy.types.Operator):
         return None
 
     def finish(self, cancelled):
-        self.area.header_text_set(None)
+        try:
+            self.area.header_text_set(None)
+        except ReferenceError:
+            pass
         return {'CANCELLED'} if cancelled else {'FINISHED'}
 
+    def cancel(self, context):
+        self.finish(True)
+
     def modal(self, context, event):
+        if context.mode != 'EDIT_MESH' or event.type == 'WINDOW_DEACTIVATE':
+            return self.finish(True)
+        try:
+            if not self.bm.is_valid:
+                self.bm = bmesh.from_edit_mesh(self.obj.data)
+                self.source = None
+        except ReferenceError:
+            return self.finish(True)
         if event.type in {'ESC', 'RIGHTMOUSE'} and event.value == 'PRESS':
             return self.finish(True)
         if event.type == 'LEFTMOUSE':
             if event.value == 'PRESS':
                 self.source = self.pick(context, event)
             elif event.value == 'RELEASE' and self.source is not None:
+                if not self.source.is_valid:
+                    self.source = None
+                    return {'RUNNING_MODAL'}
                 target = self.pick(context, event)
                 if target is not None and target != self.source:
                     mapping = weld_map(self.source, target, self.edge)

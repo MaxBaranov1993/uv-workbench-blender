@@ -319,7 +319,10 @@ def after_undo(scene):
         if current is not None:
             location = current.translation
     elif had_position:
-        tools.transform_pivot_point = old_mode
+        try:
+            tools.transform_pivot_point = old_mode or 'BOUNDING_BOX_CENTER'
+        except TypeError:
+            tools.transform_pivot_point = 'BOUNDING_BOX_CENTER'
         if backup is not None:
             location = backup.translation
     if orientation:
@@ -585,14 +588,18 @@ def find(context, region, rv3d, space, mouse, cache):
     candidates = None
     if obj.type == 'MESH' and obj.mode == 'EDIT':
         bm = bmesh.from_edit_mesh(obj.data)
-        tree = cache.get(obj.name)
-        if tree is None:
-            bm.faces.index_update()
-            tree = cache[obj.name] = BVHTree.FromBMesh(bm)
-        _co, _no, face_index, _distance = tree.find_nearest(obj.matrix_world.inverted_safe() @ location)
-        if face_index is not None and 0 <= face_index < len(bm.faces):
-            bm.faces.ensure_lookup_table()
-            candidates = bmesh_candidates(obj, bm, bm.faces[face_index])
+        cached = cache.get(obj.name)
+        if cached is None:
+            bm.verts.index_update()
+            visible = [f for f in bm.faces if not f.hide]
+            tree = BVHTree.FromPolygons([v.co for v in bm.verts],
+                                        [[v.index for v in f.verts] for f in visible]) if visible else None
+            cached = cache[obj.name] = (tree, visible)
+        tree, visible = cached
+        if tree is not None:
+            _co, _no, face_index, _distance = tree.find_nearest(obj.matrix_world.inverted_safe() @ location)
+            if face_index is not None and 0 <= face_index < len(visible):
+                candidates = bmesh_candidates(obj, bm, visible[face_index])
     else:
         candidates = mesh_candidates(obj, depsgraph, index, matrix.copy())
     if candidates is None:
@@ -656,7 +663,12 @@ class UVW_OT_pivot_point(bpy.types.Operator):
         self.cache = {}
         tools = context.tool_settings
         self.origins_only = tools.use_transform_data_origin
+        self.saved_tool = None
+        self.saved_gizmo = None
         if self.object_mode:
+            current_tool = context.workspace.tools.from_space_view3d_mode('OBJECT', create=False)
+            self.saved_tool = current_tool.idname if current_tool is not None else None
+            self.saved_gizmo = (self.space.show_gizmo, self.space.show_gizmo_tool)
             from .maya_keys import move_tool
             move_tool(context)
             tools.use_transform_data_origin = True  # dragging the manipulator moves the origin, as in Maya
@@ -863,6 +875,15 @@ class UVW_OT_pivot_point(bpy.types.Operator):
         try:
             if self.object_mode:
                 self.scene.tool_settings.use_transform_data_origin = self.origins_only
+                # Like Maya, releasing D returns to whatever tool (Rotate, Scale, Select…) was active before D.
+                if self.saved_tool and self.saved_tool != 'builtin.move' and context is not None:
+                    try:
+                        with context.temp_override(area=self.area, region=self.region):
+                            bpy.ops.wm.tool_set_by_id(name=self.saved_tool)
+                    except (RuntimeError, ReferenceError, TypeError):
+                        pass
+                if self.saved_gizmo is not None:
+                    self.space.show_gizmo, self.space.show_gizmo_tool = self.saved_gizmo
             self.area.header_text_set(None)
             self.area.tag_redraw()
         except ReferenceError:

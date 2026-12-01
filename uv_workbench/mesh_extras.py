@@ -14,7 +14,6 @@ import bpy
 from bpy.props import EnumProperty, FloatVectorProperty, StringProperty
 from mathutils import Vector
 from mathutils.bvhtree import BVHTree
-from mathutils.geometry import interpolate_bezier
 
 ACTIONS = (
     ('EDGE_FLOW', "Edit Edge Flow", "Move the selected edges so they follow the surrounding curvature"),
@@ -657,12 +656,16 @@ class UVW_OT_apply_color(bpy.types.Operator):
             if domain == 'POINT':
                 layers = bm.verts.layers.color if kind == 'BYTE_COLOR' else bm.verts.layers.float_color
                 layer = layers.get(name)
+                if layer is None:
+                    continue
                 for v in verts:
                     v[layer] = color
                     changed += 1
             else:
                 layers = bm.loops.layers.color if kind == 'BYTE_COLOR' else bm.loops.layers.float_color
                 layer = layers.get(name)
+                if layer is None:
+                    continue
                 for loop in corners:
                     loop[layer] = color
                     changed += 1

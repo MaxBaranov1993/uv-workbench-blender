@@ -41,7 +41,7 @@ ACTION_ICONS = {
 TOOL_ICONS = {
     'PIN': "pinUVTool", 'CUT': "cutUVTool", 'SEW': "sewUVTool", 'GRAB': "grabUVTool", 'PINCH': "pinchUVTool",
     'SMEAR': "smearUVTool", 'MIRROR': "symmetrizeUVTool", 'OPTIMIZE': "optimizeUVTool", 'UNFOLD': "unfoldUVTool",
-    'LATTICE': "UVLatticeTool",
+    'LATTICE': "UVLatticeTool", 'PIVOT': "UVPivotCenter",
 }
 MODE_ICONS = {'MESH_VERTEX': "UVEditorVertex", 'EDGE': "UVEditorEdge", 'FACE': "UVEditorFace",
               'VERTEX': "UVEditorUV", 'ISLAND': "UVEditorShell"}

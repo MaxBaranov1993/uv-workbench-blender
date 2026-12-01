@@ -18,10 +18,13 @@ class UVW_Preset(bpy.types.PropertyGroup):
 
 def redraw_uv_editors(_owner=None, context=None):
     context = context or bpy.context
-    screen = getattr(context, "screen", None)
-    for area in (screen.areas if screen else ()):
-        if area.type == 'IMAGE_EDITOR':
-            area.tag_redraw()
+    manager = getattr(context, "window_manager", None)
+    windows = manager.windows if manager else ()
+    for window in windows:
+        screen = window.screen
+        for area in (screen.areas if screen else ()):
+            if area.type == 'IMAGE_EDITOR':
+                area.tag_redraw()
 
 
 class UVW_Group(bpy.types.PropertyGroup):
@@ -72,8 +75,10 @@ def update_pivot_pin(settings, context):
 
 
 def update_shelf(_settings, context):
-    if context.screen:
-        for area in context.screen.areas:
+    manager = getattr(context, "window_manager", None)
+    for window in (manager.windows if manager else ()):
+        screen = window.screen
+        for area in (screen.areas if screen else ()):
             if area.ui_type in {'VIEW_3D', 'UV'}:
                 area.tag_redraw()
 
@@ -127,8 +132,16 @@ class UVW_Settings(bpy.types.PropertyGroup):
     curve_tree: PointerProperty(type=bpy.types.NodeTree)
 
     @property
+    def soft_curve_node(self):
+        tree = self.curve_tree
+        if tree is None:
+            return None
+        return next((n for n in tree.nodes if n.bl_idname == 'ShaderNodeFloatCurve'), None)
+
+    @property
     def soft_mapping(self):
-        return self.curve_tree.nodes[0].mapping
+        node = self.soft_curve_node
+        return node.mapping if node is not None else None
 
     pivot_source: EnumProperty(name="Pivot Source", items=options(('SELECTION', 'Selection'), ('AREA', 'UV Area')))
     d_point_target: EnumProperty(name="Hold D Edits", items=(
@@ -239,7 +252,6 @@ class UVW_Settings(bpy.types.PropertyGroup):
     projection_axis: EnumProperty(name="Projection Axis", items=options(
         ('AUTO', 'Auto'), ('X', 'X'), ('Y', 'Y'), ('Z', 'Z')))
     projection_keep_aspect: BoolProperty(name="Keep Aspect Ratio", default=True)
-    smart_angle: FloatProperty(name="Automatic Angle", default=66, min=1, max=89)
     seam_angle: FloatProperty(name="Seam Angle", default=45, min=0, max=180)
     seam_select: BoolProperty(name="Select Seams Only")
     stitch_reverse: BoolProperty()

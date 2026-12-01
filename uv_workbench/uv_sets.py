@@ -4,7 +4,9 @@ import bmesh
 import bpy
 from bpy.props import EnumProperty, StringProperty
 
-from .topology import edit_objects
+from mathutils import Vector
+
+from .topology import edit_objects, uv_area
 
 
 _CLIPBOARD = None
@@ -89,7 +91,7 @@ def link_uv_set(obj, name):
             raise ValueError("The Image Texture already uses a different vector source")
     else:
         node = nodes.new('ShaderNodeUVMap')
-        node.location = texture.location + (-205, 0)
+        node.location = texture.location + Vector((-205, 0))
         material.node_tree.links.new(node.outputs['UV'], socket)
     node.uv_map = name
 
@@ -112,7 +114,8 @@ class UVW_OT_uv_set(bpy.types.Operator):
 
     def invoke(self, context, event):
         if self.action in {'NEW', 'DUPLICATE'}:
-            active = context.object.data.uv_layers.active
+            obj = context.active_object
+            active = obj.data.uv_layers.active if obj and obj.type == 'MESH' else None
             self.name = f"{active.name} Copy" if self.action == 'DUPLICATE' and active else "UVMap"
             return context.window_manager.invoke_props_dialog(self)
         return self.execute(context)
@@ -135,6 +138,12 @@ class UVW_OT_uv_set(bpy.types.Operator):
         active = layers.active
         name = active.name if active else ""
         if self.action == 'TEXTURE':
+            space = context.space_data
+            if space is None or space.type != 'IMAGE_EDITOR':
+                area = uv_area(context)
+                space = area.spaces.active if area else None
+            if space is None or space.type != 'IMAGE_EDITOR':
+                raise ValueError("Open a UV Editor to load the texture")
             material = obj.active_material
             if material and material.node_tree:
                 textures = [n for n in material.node_tree.nodes if n.type == 'TEX_IMAGE' and n.image]
@@ -144,7 +153,7 @@ class UVW_OT_uv_set(bpy.types.Operator):
                         linked = [n for n in textures if any(link.from_node.type == 'UVMAP' and
                                   link.from_node.uv_map == name for link in n.inputs['Vector'].links)]
                         node = linked[0] if linked else textures[0]
-                    context.space_data.image = node.image
+                    space.image = node.image
                     return
             raise ValueError("The active material has no assigned image texture")
         if self.action == 'LINK':

@@ -105,6 +105,7 @@ class UVTopology:
         self.anchors = {}
         if self.layer is None:
             return
+        # include_unselected is also used by viewport projections that must not mutate bm.uv_select_sync_valid.
         if self.sync and not include_unselected and not self.bm.uv_select_sync_valid:
             self.bm.uv_select_sync_from_mesh()
         corners = [l for f in self.faces for l in f.loops]
@@ -460,7 +461,8 @@ def projection_edit_mode(context):
 
     # Entering Edit Mode can flush stored component flags to its current select mode.
     mode = tuple(context.tool_settings.mesh_select_mode)
-    objects = {*context.selected_editable_objects, context.active_object}
+    previous_active = context.view_layer.objects.active
+    objects = {*context.selected_editable_objects, previous_active}
     data = {obj.data for obj in objects if obj and obj.type == 'MESH'}
     saved = []
     for mesh in data:
@@ -469,12 +471,20 @@ def projection_edit_mode(context):
             flags = bytearray(len(elements))
             elements.foreach_get('select', flags)
             saved.append((mesh, domain, flags))
+    switched_active = False
+    if previous_active is None or previous_active.type != 'MESH':
+        first_mesh = next((o for o in context.selected_editable_objects if o.type == 'MESH'), None)
+        if first_mesh is not None:
+            context.view_layer.objects.active = first_mesh
+            switched_active = True
     try:
         bpy.ops.object.mode_set(mode='EDIT')
         yield
     finally:
         if context.mode == 'EDIT_MESH':
             bpy.ops.object.mode_set(mode='OBJECT')
+        if switched_active:
+            context.view_layer.objects.active = previous_active
         if tuple(context.tool_settings.mesh_select_mode) != mode:
             context.tool_settings.mesh_select_mode = mode
         for mesh, domain, flags in saved:

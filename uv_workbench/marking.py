@@ -109,7 +109,12 @@ def convert_viewport_to_uv(context):
 
 def select_mode(context, mode, obj, convert=False, mouse=None, from_hotkey=False):
     settings = context.scene.uv_workbench
-    if context.area.type == 'VIEW_3D' and mode == 'SHELL':
+    area = context.area
+    if area is None:
+        raise ValueError("Run this action from a 3D View or UV Editor")
+    if mode != 'OBJECT' and (obj is None or obj.type != 'MESH'):
+        raise ValueError("Select a mesh object")
+    if area.type == 'VIEW_3D' and mode == 'SHELL':
         from_object = context.mode != 'EDIT_MESH'
         if from_object:
             if not obj.data.uv_layers:
@@ -119,7 +124,7 @@ def select_mode(context, mode, obj, convert=False, mouse=None, from_hotkey=False
         coords = mouse if from_hotkey else _TARGETS.get(target_key(context), ("", None))[1]
         viewport_shells.enter(context, coords, from_object)
         return
-    if context.area.ui_type == 'UV' or mode in {'UV', 'SHELL', 'CORNER'}:
+    if area.ui_type == 'UV' or mode in {'UV', 'SHELL', 'CORNER'}:
         if context.mode != 'EDIT_MESH':
             set_active(context, obj, replace=bool(obj and not obj.select_get()))
             bpy.ops.object.mode_set(mode='EDIT')
@@ -199,6 +204,8 @@ def select_objects(context, objects, active=None):
 
 
 def assign_material(context, obj, material):
+    if obj.data is None or not hasattr(obj.data, "materials"):
+        raise ValueError("This object type cannot hold materials")
     set_active(context, obj)
     index = next((i for i, slot in enumerate(obj.material_slots) if slot.material == material), None)
     if index is None:
@@ -339,8 +346,11 @@ class UVW_OT_marking_action(bpy.types.Operator):
                 set_active(context, obj)
                 open_editor(context, self.mode)
         elif action == 'MAP':
+            if obj.type != 'MESH':
+                raise ValueError("Point at a mesh object")
             was_object = context.mode == 'OBJECT'
             if was_object:
+                set_active(context, obj, replace=not obj.select_get())
                 modeling.enter_edit(context)
             try:
                 if was_object:
@@ -374,17 +384,23 @@ class UVW_OT_marking_action(bpy.types.Operator):
                     bpy.ops.object.mode_set(mode='OBJECT')
                 bpy.ops.object.mode_set(mode=self.mode)
         elif action == 'ACTIVE_UV':
+            if obj.type != 'MESH':
+                raise ValueError("Select a mesh object")
             layer = obj.data.uv_layers.get(self.name)
             if layer is None:
                 raise ValueError("The UV map is no longer present")
             obj.data.uv_layers.active = layer
         elif action == 'UV_SET':
+            if obj.type != 'MESH':
+                raise ValueError("Select a mesh object")
             set_active(context, obj)
             with context.temp_override(object=obj, active_object=obj):
                 result = bpy.ops.uv_workbench.uv_set('INVOKE_DEFAULT', action=self.mode)
             if 'CANCELLED' in result:
                 raise ValueError('The UV Set operation could not run')
         elif action == 'ATTRIBUTE':
+            if obj.type != 'MESH':
+                raise ValueError("Select a mesh object")
             attrs = obj.data.attributes
             index = attrs.find(self.name)
             if index < 0:
@@ -393,9 +409,13 @@ class UVW_OT_marking_action(bpy.types.Operator):
             set_active(context, obj)
             show_properties(context, 'DATA')
         elif action == 'COLOR_NEW':
+            if obj.type != 'MESH':
+                raise ValueError("Select a mesh object")
             set_active(context, obj)
             bpy.ops.geometry.color_attribute_add('INVOKE_DEFAULT')
         elif action == 'ACTIVE_COLOR':
+            if obj.type != 'MESH':
+                raise ValueError("Select a mesh object")
             attrs = obj.data.color_attributes
             index = attrs.find(self.name)
             if index < 0:

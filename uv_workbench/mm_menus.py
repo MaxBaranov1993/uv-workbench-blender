@@ -176,7 +176,7 @@ def to_mode(kind, expand=True):
 def contained(kind):
     def run(context):
         for obj, bm in edit_mesh_items(context):
-            verts = {v for v in bm.verts if v.select}
+            verts = {v for v in bm.verts if v.select and not v.hide}
             for e in bm.edges:
                 e.select_set(False)
             for f in bm.faces:
@@ -185,10 +185,10 @@ def contained(kind):
                 v.select_set(v in verts)
             if kind == 'EDGE':
                 for e in bm.edges:
-                    e.select_set(all(v in verts for v in e.verts))
+                    e.select_set(not e.hide and all(v in verts for v in e.verts))
             else:
                 for f in bm.faces:
-                    f.select_set(all(v in verts for v in f.verts))
+                    f.select_set(not f.hide and all(v in verts for v in f.verts))
             bm.select_mode = {kind}
             bm.select_flush_mode()
             bmesh.update_edit_mesh(obj.data, loop_triangles=False, destructive=False)
@@ -203,7 +203,7 @@ def perimeter(kind):
             call('mesh.select_mode', type='FACE', use_expand=True)
         if kind == 'FACE':
             for obj, bm in edit_mesh_items(context):
-                faces = {f for f in bm.faces if f.select}
+                faces = {f for f in bm.faces if f.select and not f.hide}
                 border = {f for f in faces if any(o not in faces for e in f.edges for o in e.link_faces)
                           or any(len(e.link_faces) < 2 for e in f.edges)}
                 for f in bm.faces:
@@ -221,7 +221,7 @@ def along_loop(grow):
     """Grow or shrink an edge selection along its loops (Maya Grow/Shrink Along Loop)."""
     def run(context):
         for obj, bm in edit_mesh_items(context):
-            edges = {e for e in bm.edges if e.select}
+            edges = {e for e in bm.edges if e.select and not e.hide}
             if not edges:
                 continue
 
@@ -230,7 +230,7 @@ def along_loop(grow):
                     return None
                 faces = set(edge.link_faces)
                 for other in vert.link_edges:
-                    if other is not edge and not faces & set(other.link_faces):
+                    if other is not edge and not other.hide and not faces & set(other.link_faces):
                         return other
                 return None
             ends = {}
@@ -242,7 +242,7 @@ def along_loop(grow):
             if grow:
                 for e, sides in ends.items():
                     for _, n in sides:
-                        if n is not None:
+                        if n is not None and not n.hide:
                             n.select_set(True)
             else:
                 for e in ends:
@@ -263,6 +263,29 @@ def then(*fns):
 
 def c(idname, invoke=False, **props):
     return lambda context: call(idname, invoke, **props)
+
+
+def reset_transforms(context):
+    was_edit = context.mode == 'EDIT_MESH'
+    if was_edit:
+        call('object.mode_set', mode='OBJECT')
+    try:
+        call('object.location_clear')
+        call('object.rotation_clear')
+        call('object.scale_clear')
+    finally:
+        if was_edit:
+            call('object.mode_set', mode='EDIT')
+
+
+def to_contiguous_edges(context):
+    from . import shelf
+    if not context.tool_settings.mesh_select_mode[1]:
+        call('mesh.select_mode', type='EDGE', use_expand=True, use_extend=False)
+    try:
+        shelf.local_shelf_edges(context, 'CONTIGUOUS')
+    except ValueError:
+        call('mesh.select_edge_loop_multi')
 
 
 # --------------------------------------------------------------------------- object (RMB) menu
@@ -303,7 +326,7 @@ def object_context_items(context, obj, section):
                  act("Unparent", 'UNPARENT'),
                  act("Bounding Box", 'BOUNDS', checked=obj.display_type == 'BOUNDS'),
                  object_op("Freeze Transformations", 'object.transform_apply', location=True, rotation=True, scale=True),
-                 object_op("Reset Transformations", 'object.location_clear'),
+                 Item("Reset Transformations", reset_transforms),
                  pivot_command("Center Pivot", 'CENTER'),
                  Item("Display Local Axis", lambda c: setattr(obj, 'show_axis', not obj.show_axis),
                       checked=obj.show_axis)]
@@ -698,7 +721,7 @@ def convert_3d(context):
     return Menu({
         'N': sub("To Edges", Menu({'N': Item("To Edges", to_mode('EDGE')),
                                    'S': Item("To Contained Edges", contained('EDGE')),
-                                   'NW': Item("To Contiguous Edges", c('mesh.select_edge_loop_multi')),
+                                   'NW': Item("To Contiguous Edges", to_contiguous_edges),
                                    'NE': Item("To Edge Perimeter", perimeter('EDGE'))})),
         'NW': sub("Shrink Selection", Menu({'NW': op("Shrink", 'mesh.select_less'),
                                             'N': Item("Shrink Selection Along Loop", along_loop(False))})),

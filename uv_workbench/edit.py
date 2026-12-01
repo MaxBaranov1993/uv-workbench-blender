@@ -27,7 +27,7 @@ def pivot(context, positions):
     return box_point(box, (settings.pivot_anchor % 3) / 2, (settings.pivot_anchor // 3) / 2)
 
 
-def falloff(settings, distance):
+def falloff(settings, distance, mapping=None):
     t = max(0.0, 1.0 - distance / settings.soft_radius)
     if settings.soft_curve == 'LINEAR':
         return t
@@ -37,9 +37,13 @@ def falloff(settings, distance):
         return sqrt(t)
     if settings.soft_curve == 'CONSTANT':
         return float(t > 0)
-    if settings.soft_curve == 'CUSTOM' and settings.curve_tree:
-        settings.soft_mapping.initialize()
-        return max(0.0, min(1.0, settings.soft_mapping.evaluate(settings.soft_mapping.curves[0], t)))
+    if settings.soft_curve == 'CUSTOM':
+        if mapping is None:
+            mapping = settings.soft_mapping
+            if mapping is not None:
+                mapping.initialize()
+        if mapping is not None and mapping.curves:
+            return max(0.0, min(1.0, mapping.evaluate(mapping.curves[0], t)))
     return t * t * (3.0 - 2.0 * t)
 
 
@@ -48,6 +52,9 @@ def soft_weights(mesh, selected, settings):
         return dict.fromkeys(selected, 1.0)
     if settings.soft_space == 'OBJECT':
         return dict.fromkeys(mesh.nodes, 1.0)
+    mapping = settings.soft_mapping if settings.soft_curve == 'CUSTOM' else None
+    if mapping is not None:
+        mapping.initialize()
     if settings.soft_space == 'SURFACE':
         distances = dict.fromkeys(selected, 0.0)
         queue = [(0.0, n) for n in selected]
@@ -61,12 +68,14 @@ def soft_weights(mesh, selected, settings):
                 if length < min(settings.soft_radius, distances.get(other, float('inf'))):
                     distances[other] = length
                     heappush(queue, (length, other))
-        return {n: falloff(settings, d) for n, d in distances.items()}
+        return {n: falloff(settings, d, mapping) for n, d in distances.items()}
+    # VOLUME uses 3D model distance (like Maya's Volume falloff); GLOBAL uses 2D UV distance across UV space.
+    coord = mesh.world_position if settings.soft_space == 'VOLUME' else (lambda n: mesh.coords(n).to_3d())
     tree = KDTree(len(selected))
     for n in selected:
-        tree.insert(mesh.coords(n).to_3d(), n)
+        tree.insert(coord(n), n)
     tree.balance()
-    return {n: w for n in mesh.nodes if (w := falloff(settings, tree.find(mesh.coords(n).to_3d())[2])) > 0}
+    return {n: w for n in mesh.nodes if (w := falloff(settings, tree.find(coord(n))[2], mapping)) > 0}
 
 
 def slide(mesh, node, target, original):
@@ -140,9 +149,10 @@ def transform(context, data, mode, operation, x=0, y=0, center=None):
         mesh.flush()
 
 
-def symmetrize(mesh, nodes, settings):
+def symmetrize(mesh, nodes, settings, pairs=None):
     mapping = settings.symmetry if settings.symmetry != 'OFF' else settings.sym_uv_axis
-    pairs = mesh.symmetry_pairs(mapping, settings.topo_axis, settings.sym_center, settings.sym_tolerance)
+    if pairs is None:
+        pairs = mesh.symmetry_pairs(mapping, settings.topo_axis, settings.sym_center, settings.sym_tolerance)
     axis = int(mapping == 'UV_V')
     sources = {n: mesh.coords(n) for n in nodes}
     for n, point in sources.items():
@@ -550,7 +560,7 @@ def rectify(mesh, faces):
         scale = sqrt(uv_area / grid_area)
     else:
         scale = uv_total / world_total if world_total > EPSILON and uv_total > EPSILON else 1.0
-    mirror = -1.0 if mesh.winding(faces[0]) < 0 else 1.0  # a flipped shell stays flipped
+    mirror = -1.0 if sum(mesh.winding(face) for face in faces) < 0 else 1.0  # a flipped shell stays flipped
     flat = {node: Vector((xs[i] * mirror, ys[j])) * scale for node, (i, j) in lattice.items()}
     middle = midpoint(list(flat.values()))
     current = {node: mesh.coords(node) for node in flat}

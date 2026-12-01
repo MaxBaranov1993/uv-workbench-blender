@@ -1725,7 +1725,10 @@ def recover_cap_surface(bm, patch, candidates):
     boundary = project(patch)
     low = [min(p[k] for p in boundary) for k in (0, 1)]
     high = [max(p[k] for p in boundary) for k in (0, 1)]
-    epsilon = max(high[k] - low[k] for k in (0, 1)) * 1e-7
+    span = max(high[k] - low[k] for k in (0, 1))
+    if span <= 1e-12:
+        return
+    epsilon = span * 1e-7
     coordinates, polygons, sources = list(boundary), [list(range(len(boundary)))], [patch]
     for face in candidates:
         if normal.dot(face.normal) < .999999 or any(abs((v.co - origin).dot(normal)) > epsilon for v in face.verts):
@@ -1739,7 +1742,10 @@ def recover_cap_surface(bm, patch, candidates):
         sources.append(face)
     if len(sources) == 1:
         return
-    points, _, cells, origins, _, owners = delaunay_2d_cdt(coordinates, [], polygons, 4, epsilon, True)
+    try:
+        points, _, cells, origins, _, owners = delaunay_2d_cdt(coordinates, [], polygons, 4, epsilon, True)
+    except (ValueError, RuntimeError):
+        return
     originals = [v for f in sources for v in f.verts]
     vertices = {}
     for cell, ids in zip(cells, owners):
@@ -1754,7 +1760,17 @@ def recover_cap_surface(bm, patch, candidates):
                 else:
                     co = origin + axis * points[i].x + across * points[i].y
                 vertices[i] = bm.verts.new(co)
-        face = bm.faces.new([vertices[i] for i in cell], source)
+        verts = [vertices[i] for i in cell]
+        verts = [v for n, v in enumerate(verts) if v is not verts[n - 1]]
+        if len(verts) < 3 or len(set(verts)) != len(verts):
+            continue
+        try:
+            face = bm.faces.new(verts, source)
+        except ValueError:
+            continue
+        face.normal_update()
+        if face.normal.dot(source.normal) < 0:
+            face.normal_flip()
         for loop in face.loops:
             loop.copy_from_face_interp(source)
 

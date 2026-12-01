@@ -6,7 +6,7 @@ from bpy_extras import view3d_utils
 from mathutils.bvhtree import BVHTree
 
 from . import command
-from .topology import leave_corner_selection, meshes, selection_mode, set_mode
+from .topology import leave_corner_selection, meshes, set_mode
 
 
 def face_at(context, coords, data):
@@ -61,18 +61,18 @@ def pick_face(context, coords):
         if not obj.visible_get(viewport=context.space_data):
             continue
         bm = bmesh.from_edit_mesh(obj.data)
+        visible = [f for f in bm.faces if not f.hide]
+        if not visible:
+            continue
         local = obj.matrix_world.inverted_safe()
         start, direction = local @ origin, (local.to_3x3() @ ray).normalized()
-        # Object.ray_cast does not work in Edit Mode; a BVH of the edit mesh builds in C
-        # (about 0.13 s per million faces) and casts in microseconds.
-        bm.faces.index_update()
-        location, _, index, _ = BVHTree.FromBMesh(bm).ray_cast(start, direction)
-        if index is None or index >= len(bm.faces):
+        # Exclude hidden faces so a hidden face in front never blocks picking visible geometry behind it.
+        bm.verts.index_update()
+        tree = BVHTree.FromPolygons([v.co for v in bm.verts], [[v.index for v in f.verts] for f in visible])
+        location, _, index, _ = tree.ray_cast(start, direction)
+        if index is None or index >= len(visible):
             continue
-        bm.faces.ensure_lookup_table()
-        face = bm.faces[index]
-        if face.hide:
-            continue
+        face = visible[index]
         depth = ((obj.matrix_world @ location) - origin).dot(ray)
         if best[0] is None or depth < best[0]:
             best = (depth, obj, bm, face)
