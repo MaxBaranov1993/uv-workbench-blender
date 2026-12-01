@@ -144,6 +144,55 @@
 
 ![Панель UV Workbench](docs/images/uv-panel.png)
 
+### UV-группы и инструменты RizomUV
+
+Инструменты развёртки, выделения и раскладки по мотивам RizomUV. Всё написано в аддоне и работает внутри Blender, RizomUV для этого не нужен.
+
+**UV-группы (регионы для тримов и атласов).** Группа — это именованный прямоугольник UV-пространства с цветом: один трим на трим-шите или ячейка атласа. В RizomUV это Island Groups с рамкой, в которую пакуются острова. Панель: **UV Editor → N → UV Workbench → UV Groups**; та же панель в компактном виде есть в 3D-виде (**N → Mesh Workbench → UV Groups (Trims)**).
+
+Создать регионы:
+
+- **Draw Region** — протянуть прямоугольник мышью в UV Editor. Углы прилипают к границам тайла и соседних групп; **Ctrl** — привязка к сетке (**Snap Divisions**), **Shift** — без привязки.
+- **+** — новая группа по габаритам выделенных UV (или на весь тайл).
+- **Split into Grid** — разбить активную группу на строки и столбцы: полосы тримов за один шаг.
+- Точные значения — поля **U Min / Max, V Min / Max**; **Redraw** и **From Selection** меняют регион активной группы.
+- **Copy Groups / Paste** переносят раскладку тримов в другую сцену или файл (через буфер обмена).
+
+Отправить геометрию в группу:
+
+| Команда | Что делает |
+| --- | --- |
+| **Unfold to Group** | Выделенные грани (в 3D-виде или UV Editor) становятся отдельным шеллом, разворачиваются, выпрямляются в прямоугольник (если это сетка квадов) и ставятся в регион группы. Грани, соседние на модели, разворачиваются одним куском; ребро, помеченное швом, их разделяет. Замкнутое кольцо граней (вокруг колонны, трубы, рамы) разрезается автоматически по кратчайшему пути, если шва на нём ещё нет |
+| **Fit to Group** | Ставит выделенные шеллы в регион как есть, без развёртки |
+| **Auto Group** | Каждый шелл уходит в ту группу, чей регион ближе всего по пропорциям (аналог Hotspot) |
+| **Lay Out All Groups** | Заново раскладывает шеллы всех групп по их регионам |
+| **Assign / Remove / Select** | Записать шеллы в группу без перемещения, убрать из групп, выделить шеллы группы |
+
+Как шеллы встают в регион, задаёт режим группы (**Fit**):
+
+| Режим | Поведение |
+| --- | --- |
+| **Fit** | Шелл целиком помещается в регион, пропорции сохраняются |
+| **Fill** | Шелл растягивается на весь регион (ровная полоса на трим) |
+| **Trim Height** | Горизонтальный трим: шелл занимает высоту региона с сохранением пропорций и может выходить за регион по U, где трим повторяется |
+| **Trim Width** | То же для вертикального трима |
+| **Pack** | Несколько шеллов пакуются рядом внутри региона (ячейка атласа) |
+| **Move Only** | Шеллы переносятся в регион, размер (texel density) не меняется |
+
+**Auto Orient** выпрямляет шелл и поворачивает его на 90°, если так он лучше ложится в регион. **Margin** — отступ от края региона. **Place on** — угол, сторона или центр региона, к которому прижимается шелл. Шеллы запоминают свою группу (атрибут граней `uvw_group`), поэтому после правок достаточно нажать **Lay Out All Groups**.
+
+Из marking menu: **ПКМ → UV Groups ▸** в UV Editor и **Shift+ПКМ → UV Groups ▸** в 3D-виде (грани, UV, шеллы). Пункт с именем группы — это Unfold to Group для неё.
+
+**Развёртка:**
+
+- **Rectify** (Unfold → Rectify) — шелл из сетки квадов становится ровной сеткой: ширина каждого столбца и высота каждой строки берутся по длинам рёбер на модели, поэтому пропорции и texel density сохраняются. Аналог Rectangularize.
+- **Straighten + Unfold** (и кнопки **H** / **V**) — выделенные цепочки рёбер становятся прямыми по U или V с шагом как на модели, остальной шелл доразворачивается вокруг них. Аналог Horizontal / Vertical constraint и последующего Unfold.
+
+**Выделение** (Selection → Select By Type):
+
+- **Similar Shells** — шеллы той же формы, что выделенные (топология и длины рёбер; допуск — Similarity Tolerance).
+- **Flat Region** — от выделенных граней по соседям, пока перегиб меньше заданного угла. Аналог Magic Wand.
+
 ### Mapping как в Maya
 
 **Shift+ПКМ → Mapping** в 3D-виде открывает Planar Map X/Y/Z, Planar, Cylindrical, Spherical, Automatic, Camera-Based и Normal-Based. Проекции также доступны в **UV Workbench → Create**. Всё считается в Blender, Maya не нужна; UV записываются только выбранным граням текущей карты.
@@ -386,6 +435,7 @@ Blender --background --factory-startup --python-exit-code 1 --python tests/test_
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_merge_shells_real.py
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_uv_from_viewport.py
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_maya_select_pivot.py
+Blender --background --factory-startup --python-exit-code 1 --python tests/test_uv_groups.py
 # Compares the projections with Autodesk Maya when it is installed; without Maya only checks Blender's results.
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_projection_parity.py
 Blender --background --factory-startup --python-exit-code 1 --python tests/test_all_actions.py
@@ -407,6 +457,7 @@ Blender --factory-startup --enable-event-simulate --python tests/gui_hold_uv_poi
 Blender --factory-startup --enable-event-simulate --python tests/gui_pick_piece.py
 Blender --factory-startup --enable-event-simulate --python tests/gui_pivot_and_modes.py
 Blender --factory-startup --enable-event-simulate --python tests/gui_maya_select_pivot.py
+Blender --factory-startup --enable-event-simulate --python tests/gui_uv_groups.py -- OUTPUT_DIR
 Blender --factory-startup --enable-event-simulate --python tests/gui_multi_cut.py
 ```
 

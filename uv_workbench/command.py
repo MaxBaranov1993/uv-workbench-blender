@@ -43,6 +43,8 @@ ACTION_LABELS = {
     'ANCHOR_TO_ORIGIN': 'Move Anchor to Origin', 'CURSOR_TO_ORIGIN': 'Rotate/Scale around Origin',
     'ORIGIN_CENTER': 'Origin to Selection Center', 'CENTER_ALL': 'Anchor + Origin to Center',
     'DELETE_UVS': 'Delete UVs', 'MAP_BORDER': 'Map UV Border', 'DISPLAY_IMAGE': 'Display Image',
+    'RECTIFY': 'Rectify', 'STRAIGHTEN_UNFOLD': 'Straighten Edges and Unfold',
+    'SELECT_SIMILAR': 'Similar Shells', 'SELECT_FLAT': 'Flat Region',
 }
 ANCHOR_NAMES = ('Bottom Left', 'Bottom', 'Bottom Right', 'Left', 'Center', 'Right', 'Top Left', 'Top', 'Top Right')
 
@@ -72,7 +74,7 @@ def place_anchor(context, point):
 
 
 SELECT_ACTIONS = {'ALL', 'CLEAR', 'INVERSE', 'GROW', 'SHRINK', 'GROW_LOOP', 'SHRINK_LOOP'}
-TYPES = {'BACK', 'FRONT', 'OVERLAP', 'NON_OVERLAP', 'BORDER', 'UNMAPPED'}
+TYPES = {'BACK', 'FRONT', 'OVERLAP', 'NON_OVERLAP', 'BORDER', 'UNMAPPED', 'SELECT_SIMILAR', 'SELECT_FLAT'}
 MAPPING = projection.MAYA_ACTIONS | {'NORMAL', 'CAMERA', 'CONTOUR'}
 ARRANGE = {'SNAP_AREA', 'SNAP_TOGETHER', 'SNAP_STACK', 'DISTRIBUTE_SHELLS', 'TARGET', 'ORIENT',
            'ORIENT_EDGE', 'STACK', 'UNSTACK', 'STACK_ORIENT', 'STACK_SIMILAR', 'GATHER', 'RANDOM',
@@ -91,6 +93,7 @@ ACTION_OPTIONS = {
     'GRID': ('grid_u', 'grid_v'), 'MATCH': ('match_tolerance',),
     'NORMALIZE': ('normalize_u', 'normalize_v', 'normalize_keep_aspect'),
     'UNSTACK': ('shell_padding',), 'STACK_SIMILAR': ('stack_tolerance',),
+    'SELECT_SIMILAR': ('stack_tolerance',), 'SELECT_FLAT': ('wand_angle',),
     'RANDOM': ('random_u', 'random_v', 'random_rotate', 'random_scale', 'random_seed'),
     'LAYOUT': ('layout_margin', 'layout_rotate', 'layout_scale', 'layout_udim'),
     'LAYOUT_ALONG': ('layout_axis', 'shell_padding'),
@@ -157,6 +160,37 @@ def choose(context, data, mode, action):
 
 
 def choose_type(context, data, mode, action):
+    if action == 'SELECT_SIMILAR':
+        # RizomUV Select Similar: the shells with the shape (topology and edge lengths) of the selected ones.
+        s = context.scene.uv_workbench
+        everything = meshes(context, include_unselected=True)
+        # The seeds are what the editor shows as selected; the shells are compared whole.
+        seeds = {}
+        for m in data:
+            m.bm.faces.index_update()
+            seeds[m.obj.name] = {face.index for face in m.chosen_faces(mode)}
+        wanted = {edit.shape_signature(m, i, s.stack_tolerance) for m in everything
+                  for i, (faces, _nodes) in enumerate(m.islands)
+                  if any(face.index in seeds.get(m.obj.name, ()) for face in faces)}
+        if not wanted:
+            raise ValueError("Select a UV shell or components on it")
+        found = 0
+        for m in everything:
+            shells = {i for i in range(len(m.islands)) if edit.shape_signature(m, i, s.stack_tolerance) in wanted}
+            found += len(shells)
+            m.write_selection(mode, m.convert('ISLAND', mode, shells))
+        clear_order(context)
+        return f"{found} similar shell(s)"
+    if action == 'SELECT_FLAT':
+        s = context.scene.uv_workbench
+        everything = meshes(context, include_unselected=True)
+        picked = {m: m.chosen_faces(mode) for m in everything}
+        if not any(picked.values()):
+            raise ValueError("Select a face to start from")
+        for m, faces in picked.items():
+            m.write_selection(mode, m.convert('FACE', mode, edit.flat_region(m, faces, s.wand_angle)))
+        clear_order(context)
+        return None
     if action == 'UNMAPPED':
         set_mode(context, 'FACE')
         for obj in edit_objects(context):
@@ -460,7 +494,10 @@ def run(context, action, arg=0, x=0.0, y=0.0):
         return run_mapping(context, action)
     if action == 'CLEAR_SETTINGS':
         for key in list(s.keys()):
-            del s[key]
+            # UV groups are data of the scene (shells are tagged with their ids) and the 3D pivot state owns
+            # the 3D cursor for now: neither is a setting to reset.
+            if not key.startswith(('uv_group', 'pivot3d_')):
+                del s[key]
         return
     if action == 'CURVE_RESET':
         mapping = make_curve(s)
@@ -527,7 +564,7 @@ def run(context, action, arg=0, x=0.0, y=0.0):
     if action in SELECT_ACTIONS:
         choose(context, data, mode, action)
     elif action in TYPES:
-        choose_type(context, data, mode, action)
+        return choose_type(context, data, mode, action)
     elif action == 'DELETE_UVS':
         # Maya removes the texture coordinates of the faces; here they collapse to 0, 0, which the
         # toolkit treats as unmapped (Select Unmapped Faces finds them again).
@@ -683,6 +720,54 @@ def run(context, action, arg=0, x=0.0, y=0.0):
                 for loop, value in zip(loops, values[1:] + values[:1]):
                     loop[m.layer].uv = value
             m.flush()
+    elif action == 'STRAIGHTEN_UNFOLD':
+        fixed = {}
+        for m in data:
+            edges = m.chosen_edges(mode)
+            if edges:
+                fixed[m] = edit.straighten_chains(m, edges, arg)
+                m.flush()
+        if not any(fixed.values()):
+            raise ValueError("Select open chains of edges to straighten (not a closed loop)")
+        # The straight edges stay where they are (pinned for the solve); the rest of their shells is unfolded.
+        island = context.tool_settings.use_uv_select_island
+        saved = {m: m.selected(mode) for m in data}
+        try:
+            set_mode(context, 'VERTEX')
+            free = False
+            for m in data:
+                held = fixed.get(m, set())
+                loose = {n for _faces, nodes in m.islands if nodes & held for n in nodes} - held
+                m.write_selection('VERTEX', loose)
+                free = free or bool(loose)
+            targets = {m: {n: m.coords(n) for n in held} for m, held in fixed.items()}
+            if free:
+                unfold(context, data, 'VERTEX')
+                for m, held in fixed.items():
+                    for _faces, nodes in m.islands:
+                        if nodes & held:
+                            edit.carry_back(m, nodes, targets[m])
+                    m.flush()
+        finally:
+            set_mode(context, mode)
+            context.tool_settings.use_uv_select_island = island
+            for m, items in saved.items():
+                m.write_selection(mode, items)
+    elif action == 'RECTIFY':
+        shells = [(m, i) for m in data for i in m.selected_islands(mode)]
+        if not shells:
+            raise ValueError("Select a UV shell or components on it")
+        failed = []
+        for m, index in shells:
+            try:
+                edit.rectify(m, m.islands[index][0])
+            except ValueError as error:
+                failed.append(str(error))
+        for m in data:
+            m.flush()
+        if len(failed) == len(shells):
+            raise ValueError(failed[0])
+        return f"Rectified {len(shells) - len(failed)} shell(s)" + (f", {len(failed)} skipped: {failed[0]}" if failed else "")
     elif action in {'STRAIGHTEN', 'STRAIGHTEN_SHELL'}:
         for m in data:
             edit.straighten(m, m.chosen_nodes(mode), s, action == 'STRAIGHTEN_SHELL')

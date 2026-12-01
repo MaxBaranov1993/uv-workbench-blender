@@ -514,7 +514,7 @@ def face_tools(context):
         op("Duplicate Face", 'mesh.duplicate_move', invoke=True),
         op("Transform Component", 'transform.translate', invoke=True),
         tool("Connect Tool", 'builtin.loop_cut'), model("Target Weld Tool", 'TARGET_WELD'), DIVIDER,
-        sub("Mapping", mapping_3d),
+        sub("Mapping", mapping_3d), sub("UV Groups", uv_groups_menu),
         sub("Polygon Display", polygon_display('FACE')),
     ])
 
@@ -625,7 +625,7 @@ def uv_tools_3d(context):
         'E': uv("Sew UVs", 'SEW'), 'SE': uv("Create UV Shell", 'SHELL'),
         'S': uv_native("Merge UVs", 'remove_doubles'), 'SW': extra("Delete UVs", 'DELETE_UVS'), 'W': uv("Cut UVs", 'CUT'),
         'NW': uv_tool("3D Cut and Sew UV Tool", 'CUT'),
-    }, [uv("Auto Seams", 'AUTO_SEAMS')] + uv_3d_tail())
+    }, [uv("Auto Seams", 'AUTO_SEAMS'), uv("Rectify", 'RECTIFY'), sub("UV Groups", uv_groups_menu)] + uv_3d_tail())
 
 
 def shell_tools_3d(context):
@@ -633,7 +633,7 @@ def shell_tools_3d(context):
         'N': sub("Mapping", mapping_radial), 'NE': uv_tool("3D Grab UV Tool", 'GRAB'),
         'E': uv("Optimize", 'OPTIMIZE'), 'SE': uv("Flip", 'FLIP'), 'S': uv("Auto Seams", 'AUTO_SEAMS'),
         'SW': uv("Layout", 'LAYOUT'), 'W': uv("Unfold", 'UNFOLD'), 'NW': uv_tool("3D Cut and Sew UV Tool", 'CUT'),
-    }, uv_3d_tail()[1:])
+    }, [uv("Rectify", 'RECTIFY'), sub("UV Groups", uv_groups_menu)] + uv_3d_tail())
 
 
 def create_tools(context):
@@ -751,7 +751,8 @@ def uv_select_items():
             uv("Shrink Along Loop", 'SHRINK_LOOP'), DIVIDER,
             uv("Select Back-Facing", 'BACK'), uv("Select Front-Facing", 'FRONT'), uv("Select Overlapping", 'OVERLAP'),
             uv("Select Non-Overlapping", 'NON_OVERLAP'), uv("Select Texture Borders", 'BORDER'),
-            uv("Select Unmapped Faces", 'UNMAPPED')]
+            uv("Select Unmapped Faces", 'UNMAPPED'), DIVIDER,
+            uv("Select Similar Shells", 'SELECT_SIMILAR'), uv("Select Flat Region", 'SELECT_FLAT')]
 
 
 def uv_cut_items():
@@ -849,6 +850,23 @@ def origin_menu(context):
         toggle("Show Origin", lambda c: c.scene.uv_workbench, 'show_origin')])
 
 
+def uv_groups_menu(context):
+    """UV groups (uv_groups.py): send the selection to a region of the trim sheet."""
+    groups = context.scene.uv_workbench.uv_groups
+
+    def command_item(label, action, index=-1):
+        return Item(label, in_uv_editor(lambda c: call('uv_workbench.uv_group', action=action, group=index)))
+    if not len(groups):
+        return Menu(linear=[Item("No UV groups yet: UV Editor → N → UV Groups", enabled=False),
+                            command_item("New UV Group", 'ADD')])
+    listed = lambda action: Menu(linear=[command_item(group.name, action, index) for index, group in enumerate(groups)])
+    return Menu(linear=[command_item(f"→ {group.name}", 'UNFOLD', index) for index, group in enumerate(groups)] + [
+        DIVIDER, command_item("Auto Group (Best Proportions)", 'AUTO'),
+        sub("Fit Without Unfolding", listed('FIT')), sub("Assign Without Moving", listed('ASSIGN')),
+        sub("Select Shells of", listed('SELECT')), DIVIDER,
+        command_item("Lay Out All Groups", 'PACK_ALL'), command_item("Remove from Groups", 'UNASSIGN')])
+
+
 def uv_main(context):
     # texturePanelMenus.mel textureWindowCreatePopupRadialMenu: S Face, N Edge, E UV, W Vertex, NW UV Shell;
     # the linear part is the popup version of the UV Editor menu bar.
@@ -865,6 +883,7 @@ def uv_main(context):
                                             op("Reload Image", 'image.reload')])),
         sub("UV Sets", lambda c: Menu(linear=uv_set_items(c))),
         DIVIDER,
+        sub("UV Groups", uv_groups_menu),
         sub("Anchor Point", anchor_menu),
         sub("Origin", origin_menu),
         DIVIDER,
@@ -890,7 +909,10 @@ def layout_menu():
 
 def unfold_menu():
     return Menu({'W': uv("Unfold", 'UNFOLD'), 'NW': uv("Unfold Along U", 'UNFOLD_ALONG', settings={'unfold_axis': 'U'}),
-                 'SW': uv("Unfold Along V", 'UNFOLD_ALONG', settings={'unfold_axis': 'V'})})
+                 'SW': uv("Unfold Along V", 'UNFOLD_ALONG', settings={'unfold_axis': 'V'})},
+                [uv("Rectify", 'RECTIFY'), uv("Straighten Edges and Unfold", 'STRAIGHTEN_UNFOLD'),
+                 uv("Straighten Horizontal and Unfold", 'STRAIGHTEN_UNFOLD', 1),
+                 uv("Straighten Vertical and Unfold", 'STRAIGHTEN_UNFOLD', 2)])
 
 
 def mapping_uv():

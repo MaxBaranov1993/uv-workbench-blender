@@ -474,6 +474,99 @@ def square_patch(mesh, faces, anchors, iterations):
     return by_loop
 
 
+def quad_lattice(mesh, faces):
+    """Integer grid coordinates of the UVs of a shell made of quads, or ValueError when it is not a regular grid
+    (triangles, n-gons, a pole inside the shell, a shell closed on itself)."""
+    faces = list(faces)
+    if not faces:
+        raise ValueError("Select a shell of quads")
+    if any(len(face.loops) != 4 for face in faces):
+        raise ValueError("Rectify needs a shell made of quads only")
+    inside = set(faces)
+    lattice = {}
+    for loop, cell in zip(faces[0].loops, ((0, 0), (1, 0), (1, 1), (0, 1))):
+        lattice[mesh.node[loop]] = cell
+    seen, queue = {faces[0]}, [faces[0]]
+    for face in queue:
+        corners = [mesh.node[loop] for loop in face.loops]
+        for k in range(4):
+            a, b, behind = corners[k], corners[(k + 1) % 4], corners[k - 1]
+            away = (lattice[a][0] - lattice[behind][0], lattice[a][1] - lattice[behind][1])
+            for side in mesh.edges[mesh.edge_key(a, b)]:
+                other = side.face
+                if other in seen or other not in inside:
+                    continue
+                ring = [mesh.node[loop] for loop in other.loops]
+                for base in (a, b):
+                    at = ring.index(base)
+                    far = ring[(at + 1) % 4] if ring[(at + 1) % 4] not in (a, b) else ring[at - 1]
+                    cell = (lattice[base][0] + away[0], lattice[base][1] + away[1])
+                    if lattice.setdefault(far, cell) != cell:
+                        raise ValueError("Rectify needs a regular grid of quads (no poles inside the shell)")
+                seen.add(other)
+                queue.append(other)
+    if len(seen) != len(faces):
+        raise ValueError("Rectify works on one connected shell at a time")
+    if len(set(lattice.values())) != len(lattice):
+        raise ValueError("Rectify needs a shell that does not close on itself: cut it open first")
+    return lattice
+
+
+def rectify(mesh, faces):
+    """RizomUV Rectangularize: a shell of quads becomes a straight grid. Every column is as wide and every row
+    as tall as its edges are on the model on average, so the shell gets the proportions of the model; it keeps
+    the UV area it had. Pinned UVs move with the rest: a rectangle has no room for them to stay."""
+    faces = list(faces)
+    lattice = quad_lattice(mesh, faces)
+    spans = (defaultdict(list), defaultdict(list))
+    world_total = uv_total = 0.0
+    edges = {edge for face in faces for edge in mesh.face_edges[face]}
+    for a, b in edges:
+        (ia, ja), (ib, jb) = lattice[a], lattice[b]
+        length = (mesh.world_position(a) - mesh.world_position(b)).length
+        world_total += length
+        uv_total += (mesh.coords(a) - mesh.coords(b)).length
+        if ja == jb:
+            spans[0][min(ia, ib)].append(length)
+        else:
+            spans[1][min(ja, jb)].append(length)
+
+    def positions(axis):
+        low = min(cell[axis] for cell in lattice.values())
+        high = max(cell[axis] for cell in lattice.values())
+        result, value = {low: 0.0}, 0.0
+        for index in range(low, high):
+            lengths = spans[axis].get(index) or [0.0]
+            value += sum(lengths) / len(lengths)
+            result[index + 1] = value
+        return result
+
+    xs, ys = positions(0), positions(1)
+    cells = {(min(lattice[mesh.node[loop]][0] for loop in face.loops),
+              min(lattice[mesh.node[loop]][1] for loop in face.loops)) for face in faces}
+    grid_area = sum((xs[i + 1] - xs[i]) * (ys[j + 1] - ys[j]) for i, j in cells)
+    uv_area = sum(abs(mesh.winding(face)) for face in faces)
+    if grid_area > EPSILON ** 2 and uv_area > EPSILON ** 2:
+        scale = sqrt(uv_area / grid_area)
+    else:
+        scale = uv_total / world_total if world_total > EPSILON and uv_total > EPSILON else 1.0
+    mirror = -1.0 if mesh.winding(faces[0]) < 0 else 1.0  # a flipped shell stays flipped
+    flat = {node: Vector((xs[i] * mirror, ys[j])) * scale for node, (i, j) in lattice.items()}
+    middle = midpoint(list(flat.values()))
+    current = {node: mesh.coords(node) for node in flat}
+    centre = midpoint(list(current.values()))
+    # Keep the shell the way it lies now: the quarter turn that moves its UVs least.
+    turns = ((1, 0, 0, 1), (0, -1, 1, 0), (-1, 0, 0, -1), (0, 1, -1, 0))
+
+    def turned(point, turn):
+        x, y = point - middle
+        return centre + Vector((turn[0] * x + turn[1] * y, turn[2] * x + turn[3] * y))
+
+    best = min(turns, key=lambda turn: sum((turned(flat[n], turn) - current[n]).length_squared for n in flat))
+    for node, point in flat.items():
+        mesh.set_coords(node, turned(point, best), pins=False)
+
+
 def relax(mesh, nodes, iterations, strength=0.5, axis=None, boundary=True):
     selected = set(nodes)
     if boundary:
@@ -535,6 +628,78 @@ def straighten(mesh, nodes, settings, shell=False):
                 mesh.set_coords(n, co)
     if shell and nodes != shell_nodes:
         relax(mesh, shell_nodes - nodes, min(20, settings.iterations), boundary=True)
+
+
+def straighten_chains(mesh, edges, direction=0):
+    """RizomUV's horizontal / vertical edge constraint: every chain of the given edges becomes a straight line
+    along U or V. direction: 0 the axis the chain is closest to, 1 horizontal, 2 vertical. The UVs keep their
+    order and the spacing of the model, the chain keeps its length. Returns the UVs that were placed."""
+    links = defaultdict(set)
+    for a, b in edges:
+        links[a].add(b)
+        links[b].add(a)
+    placed = set()
+    for chain in connected(list(links), links.__getitem__):
+        points = [mesh.coords(n) for n in chain]
+        ends = [n for n in chain if len(links[n]) == 1]
+        if len(ends) != 2 or any(len(links[n]) > 2 for n in chain):
+            continue  # a closed loop or branching edges cannot become one straight line
+        order, previous = [ends[0]], None
+        while order[-1] != ends[1]:
+            following = next(n for n in links[order[-1]] if n != previous)
+            previous = order[-1]
+            order.append(following)
+        delta = mesh.coords(order[-1]) - mesh.coords(order[0])
+        along = int(abs(delta.y) > abs(delta.x)) if direction == 0 else direction - 1
+        sign = -1.0 if delta[along] < 0 else 1.0
+        steps = [(mesh.world_position(a) - mesh.world_position(b)).length for a, b in zip(order, order[1:])]
+        length = sum((mesh.coords(a) - mesh.coords(b)).length for a, b in zip(order, order[1:]))
+        scale = length / sum(steps) if sum(steps) > EPSILON else 0.0
+        centre = midpoint(points)
+        offset = -sum(steps) * scale * .5
+        for index, n in enumerate(order):
+            point = centre.copy()
+            point[along] = centre[along] + sign * offset
+            mesh.set_coords(n, point, pins=False)
+            if index < len(steps):
+                offset += steps[index] * scale
+        placed.update(order)
+    return placed
+
+
+def carry_back(mesh, nodes, targets):
+    """After a solve that let held UVs drift (Blender's Minimum Stretch treats pins as a strong wish, and the
+    result is fitted to the old bounds): turn, scale and move the shell so the held UVs are back on their
+    places as well as a rigid motion allows, then put them there exactly."""
+    held = [n for n in targets if n in nodes]
+    if len(held) < 2:
+        return
+    now = [complex(*mesh.coords(n)) for n in held]
+    want = [complex(*targets[n]) for n in held]
+    now_mid, want_mid = sum(now) / len(now), sum(want) / len(want)
+    spread = sum(abs(p - now_mid) ** 2 for p in now)
+    if spread <= EPSILON ** 2:
+        return
+    turn = sum((w - want_mid) * (p - now_mid).conjugate() for p, w in zip(now, want)) / spread
+    for n in nodes:
+        point = (complex(*mesh.coords(n)) - now_mid) * turn + want_mid
+        mesh.set_coords(n, Vector((point.real, point.imag)), pins=False)
+    for n in held:
+        mesh.set_coords(n, targets[n], pins=False)
+
+
+def flat_region(mesh, faces, angle):
+    """RizomUV's magic wand: the faces reached from the given ones across edges that bend less than the angle."""
+    visible = set(mesh.faces)
+    limit = cos(radians(angle))
+    region, queue = set(faces), list(faces)
+    for face in queue:
+        for edge in face.edges:
+            for other in edge.link_faces:
+                if other not in region and other in visible and face.normal.dot(other.normal) >= limit:
+                    region.add(other)
+                    queue.append(other)
+    return region
 
 
 def orientation(mesh, nodes, edges=None):

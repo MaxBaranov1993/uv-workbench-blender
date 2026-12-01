@@ -19,7 +19,7 @@ from uv_workbench.topology import meshes, window_region
 SELECTION_DEPENDENT = {
     'SNAP_TOGETHER', 'CONTOUR', 'SEW', 'STITCH', 'CUT', 'LINEAR', 'ORIENT_EDGE', 'TARGET', 'MATCH',
     'SNAP_STACK', 'UNMAPPED', 'STRAIGHTEN', 'DISTRIBUTE', 'MEASURE', 'BEST_PLANE', 'SHELL_GRID',
-    'STRAIGHTEN_SHELL',
+    'STRAIGHTEN_SHELL', 'STRAIGHTEN_UNFOLD',  # open chains of edges only
 }
 SKIP = {'CLEAR_SETTINGS', 'CHECKER', 'CURVE_RESET', 'PIVOT_EDIT', 'CAMERA'}
 

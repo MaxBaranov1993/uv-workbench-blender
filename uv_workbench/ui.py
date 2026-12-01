@@ -2,7 +2,7 @@
 
 import bpy
 
-from . import icons
+from . import icons, uv_groups
 from .command import ACTION_LABELS, PRESET_DEFAULTS, edit_poll
 from .interaction import TOOL_NAMES
 from .topology import selection_mode
@@ -127,6 +127,10 @@ class UVW_PT_types(UVW_PT_base, bpy.types.Panel):
         pair(self.layout, 'BACK', 'FRONT')
         pair(self.layout, 'OVERLAP', 'NON_OVERLAP')
         pair(self.layout, 'BORDER', 'UNMAPPED')
+        row = self.layout.row(align=True)
+        button(row, 'SELECT_SIMILAR')
+        button(row, 'SELECT_FLAT')
+        row.prop(context.scene.uv_workbench, "wand_angle", text="")
 
 
 class UVW_PT_soft(UVW_PT_base, bpy.types.Panel):
@@ -308,6 +312,11 @@ class UVW_PT_unfold(UVW_PT_base, bpy.types.Panel):
         row.prop(s, "straight_angle", text="")
         axes(row, s, "straight_u", "straight_v")
         pair(self.layout, 'STRAIGHTEN_SHELL', 'STRAIGHTEN_BORDER')
+        button(self.layout, 'RECTIFY')
+        row = self.layout.row(align=True)
+        button(row, 'STRAIGHTEN_UNFOLD', "Straighten + Unfold")
+        button(row, 'STRAIGHTEN_UNFOLD', "H", arg=1)
+        button(row, 'STRAIGHTEN_UNFOLD', "V", arg=2)
 
 
 class UVW_PT_align(UVW_PT_base, bpy.types.Panel):
@@ -493,5 +502,5 @@ def preset_menu(kind):
 
 classes = tuple(map(preset_menu, PRESET_DEFAULTS)) + (
     UVW_PT_selection, UVW_PT_pins, UVW_PT_types, UVW_PT_soft, UVW_PT_transform, UVW_PT_brushes,
-    UVW_PT_create, UVW_PT_cut, UVW_PT_unfold, UVW_PT_align, UVW_PT_arrange, UVW_PT_qa, UVW_PT_sets, UVW_PT_display, UVW_PT_options,
+    UVW_PT_create, UVW_PT_cut, UVW_PT_unfold, UVW_PT_align, UVW_PT_arrange, uv_groups.UVW_PT_groups, UVW_PT_qa, UVW_PT_sets, UVW_PT_display, UVW_PT_options,
 )

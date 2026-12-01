@@ -16,6 +16,43 @@ class UVW_Preset(bpy.types.PropertyGroup):
     value: FloatProperty()
 
 
+def redraw_uv_editors(_owner=None, context=None):
+    context = context or bpy.context
+    screen = getattr(context, "screen", None)
+    for area in (screen.areas if screen else ()):
+        if area.type == 'IMAGE_EDITOR':
+            area.tag_redraw()
+
+
+class UVW_Group(bpy.types.PropertyGroup):
+    """A UV group: a named rectangle of the UV space that shells are unfolded, fitted or packed into.
+    RizomUV's island groups with a packing box, shaped for trim sheets (uv_groups.py)."""
+    uid: IntProperty()
+    u_min: FloatProperty(name="U Min", default=0.0, precision=4, update=redraw_uv_editors)
+    u_max: FloatProperty(name="U Max", default=1.0, precision=4, update=redraw_uv_editors)
+    v_min: FloatProperty(name="V Min", default=0.0, precision=4, update=redraw_uv_editors)
+    v_max: FloatProperty(name="V Max", default=1.0, precision=4, update=redraw_uv_editors)
+    color: FloatVectorProperty(name="Colour", subtype='COLOR', size=3, min=0, max=1, default=(.25, .7, 1.0),
+                               update=redraw_uv_editors)
+    mode: EnumProperty(name="Fit", items=(
+        ('FIT', "Fit", "Each shell is scaled to fit inside the region; its proportions stay"),
+        ('FILL', "Fill", "Each shell is stretched over the whole region (a straight strip on a trim)"),
+        ('FIT_V', "Trim Height", "Horizontal trim: each shell takes the height of the region and keeps its "
+                                 "proportions; it may run past the region along U, where the trim repeats"),
+        ('FIT_U', "Trim Width", "Vertical trim: each shell takes the width of the region and keeps its "
+                                "proportions; it may run past the region along V"),
+        ('PACK', "Pack", "The shells are packed side by side inside the region"),
+        ('KEEP', "Move Only", "The shells are moved into the region and keep their size (texel density)"),
+    ), default='FIT')
+    anchor: IntProperty(name="Anchor", default=4, min=0, max=8,
+                        description="Corner, side or centre of the region the shells are placed on")
+    margin: FloatProperty(name="Margin", default=0.0, min=0.0, max=.45, precision=4,
+                          description="Gap kept free along the border of the region, in UV units")
+    orient: BoolProperty(name="Auto Orient", default=True,
+                         description="Straighten each shell and turn it a quarter where that fits the region better")
+    show: BoolProperty(name="Show", default=True, update=redraw_uv_editors)
+
+
 def update_navigation_hotkeys(settings, context):
     from .maya_keys import hotkeys_changed
     hotkeys_changed(settings)
@@ -100,6 +137,19 @@ class UVW_Settings(bpy.types.PropertyGroup):
         ('ANCHOR', "Anchor Point", "Drag the anchor used for UV rotation and scaling", 0),
         ('ORIGIN', "Origin", "Drag the reference point used by Move to Origin", 1),
     ), default='BOTH')
+
+    # UV groups (uv_groups.py)
+    uv_groups: CollectionProperty(type=UVW_Group)
+    uv_group_index: IntProperty(name="Active UV Group", default=0, min=0, update=redraw_uv_editors)
+    uv_group_uid: IntProperty(default=0, options={'HIDDEN'})
+    uv_groups_show: BoolProperty(name="Show UV Groups", default=True, update=redraw_uv_editors,
+                                 description="Draw the regions of the UV groups in the UV Editor")
+    uv_group_rectify: BoolProperty(
+        name="Rectify Quad Shells", default=True,
+        description="Unfold to Group turns shells made of a regular grid of quads into straight rectangles")
+    uv_group_snap: IntProperty(
+        name="Snap Divisions", default=32, min=1, max=4096,
+        description="Ctrl while drawing a region snaps its corners to this many steps per tile")
 
     # 3D View: Maya selection and pivots (select_through.py, pivot.py)
     camera_based_selection: BoolProperty(
@@ -199,6 +249,8 @@ class UVW_Settings(bpy.types.PropertyGroup):
         ('ANGLE_BASED', 'Angle Based'), ('CONFORMAL', 'Conformal'), ('MINIMUM_STRETCH', 'Minimum Stretch')),
         default='MINIMUM_STRETCH')
     straight_angle: FloatProperty(name="Tolerance °", default=30, min=0, max=90)
+    wand_angle: FloatProperty(name="Flat Angle °", default=15, min=0, max=180,
+                              description="Flat Region grows over edges that bend less than this")
     straight_u: BoolProperty(name="U", default=True)
     straight_v: BoolProperty(name="V", default=True)
 

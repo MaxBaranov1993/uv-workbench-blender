@@ -395,6 +395,11 @@ class UVW_PT_mesh_workbench(bpy.types.Panel):
         row = self.layout.row(align=True)
         row.prop(context.scene.uv_workbench, "multicut_snap_step", text="Cut Snap %")
         row.prop(context.scene.uv_workbench, "multicut_edge_flow", text="Edge Flow", toggle=True)
+        header, body = self.layout.panel("uvw_uv_groups", default_closed=True)
+        header.label(text="UV Groups (Trims)")
+        if body is not None:
+            from . import uv_groups
+            uv_groups.draw_groups_ui(body, context, compact=True)
         header, body = self.layout.panel("uvw_maya_select_pivot", default_closed=False)
         header.label(text="Selection and Pivot (Maya)")
         if body is not None:
