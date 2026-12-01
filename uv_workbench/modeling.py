@@ -395,6 +395,22 @@ class UVW_PT_mesh_workbench(bpy.types.Panel):
         row = self.layout.row(align=True)
         row.prop(context.scene.uv_workbench, "multicut_snap_step", text="Cut Snap %")
         row.prop(context.scene.uv_workbench, "multicut_edge_flow", text="Edge Flow", toggle=True)
+        header, body = self.layout.panel("uvw_maya_select_pivot", default_closed=False)
+        header.label(text="Selection and Pivot (Maya)")
+        if body is not None:
+            s = context.scene.uv_workbench
+            col = body.column(align=True)
+            col.prop(s, "camera_based_selection")
+            col.prop(s, "select_whole_face")
+            col = body.column(align=True)
+            col.prop(s, "pivot_origin")
+            col.prop(s, "pivot_pin")
+            col.prop(s, "pivot_snap_position")
+            col.prop(s, "pivot_snap_orientation")
+            row = body.row(align=True)
+            row.operator("uv_workbench.pivot", text="Center Pivot").action = 'CENTER'
+            row.operator("uv_workbench.pivot", text="Reset").action = 'RESET'
+            row.operator("uv_workbench.pivot", text="Bake").action = 'BAKE'
 
 
 classes = (UVW_OT_target_weld, UVW_OT_model, UVW_OT_polygon_tool, UVW_MT_boolean, UVW_PT_mesh_workbench)

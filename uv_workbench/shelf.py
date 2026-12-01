@@ -10,7 +10,7 @@ import bpy
 from bpy.props import EnumProperty
 from mathutils import Matrix
 
-from . import command, icons, mm_menus, same_geometry
+from . import command, icons, mm_menus, pivot, same_geometry
 from .topology import window_region
 
 
@@ -25,7 +25,7 @@ BUTTONS = (
      "(several selected meshes are combined first)", 'AUTOMERGE_ON'),
     ('RESET', "Reset Transformations", "Reset location, rotation and scale of selected objects", 'LOOP_BACK'),
     ('FREEZE', "Freeze Transformations", "Apply location, rotation and scale to selected objects", 'TRANSFORM_ORIGINS'),
-    ('CENTER', "Center Pivot", "Move the origin to the center of the selected object's bounding box", 'PIVOT_BOUNDBOX'),
+    ('CENTER', "Center Pivot", "Move the origin and manipulator to the center of the selected object's bounding box", 'PIVOT_BOUNDBOX'),
     ('BAKE_PIVOT', "Bake Pivot", "Use the 3D Cursor's position and orientation as the selected object's pivot", 'CURSOR'),
     ('FACE_NORMALS', "Set to Face", "Set the selected corner normals to their face normals", 'NORMALS_FACE'),
     ('CONTIGUOUS', "Contiguous Edges", "Extend selected edges along contiguous paths", 'EDGESEL'),
@@ -335,8 +335,9 @@ def invert(context):
     return None
 
 
-def apply_transforms(context, action, objects):
+def apply_transforms(context, action, objects, *, editing=False):
     skipped = []
+    centered = []
     for obj in objects:
         # origin_set returns FINISHED even for objects without a geometry center.
         if action == 'CENTER' and obj.type not in {
@@ -350,11 +351,19 @@ def apply_transforms(context, action, objects):
                 if action == 'FREEZE':
                     result = bpy.ops.object.transform_apply(location=True, rotation=True, scale=True, isolate_users=True)
                 else:
-                    result = bpy.ops.object.origin_set(type='ORIGIN_GEOMETRY', center='BOUNDS')
+                    result = bpy.ops.object.origin_set('EXEC_DEFAULT', False, type='ORIGIN_GEOMETRY', center='BOUNDS')
             except RuntimeError:
                 result = {'CANCELLED'}
             if 'FINISHED' not in result:
                 skipped.append(obj.name)
+            elif action == 'CENTER':
+                centered.append(obj)
+    if centered:
+        context.view_layer.update()
+        pivot.align_to_origins(context, centered, editing=editing)
+        context.scene.update_tag()
+        for obj in centered:
+            obj.update_tag()
     if len(skipped) == len(objects):
         raise ValueError("Cannot apply " + LABELS[action][0] + " to " + ", ".join(skipped))
     if skipped:
@@ -396,7 +405,7 @@ def operate(context, action):
         if action == 'BAKE_PIVOT':
             return bake_cursor_pivot(context, objects)
         if action in {'FREEZE', 'CENTER'}:
-            return apply_transforms(context, action, objects)
+            return apply_transforms(context, action, objects, editing=editing)
         if action == 'RESET':
             with context.temp_override(selected_editable_objects=objects, selected_objects=objects):
                 bpy.ops.object.location_clear()
@@ -414,6 +423,8 @@ def operate(context, action):
             finally:
                 for obj in changed:
                     obj.select_set(obj not in objects)
+            if action == 'CENTER' and context.scene.uv_workbench.pivot3d_position:
+                pivot.remember_selection(context)
     return None
 
 

@@ -129,7 +129,72 @@ def steps():
     loop = [e for e in bm.edges if e.select]
     assert loop and all((e.verts[0].co.x + e.verts[1].co.x) / 2 < 1.5 for e in loop), len(loop)
     print(f"PASS double-click on an edge still selects a loop ({len(loop)} edges)", flush=True)
-    print("RESULT pick piece passed", flush=True)
+    with bpy.context.temp_override(area=view, region=topology.window_region(view)):
+        bpy.ops.object.mode_set(mode='OBJECT')
+        bpy.data.objects.remove(S['obj'], do_unlink=True)
+        data = bpy.data.meshes.new("Rail")
+        vertices = [(x, y, 0) for y in (0, 1, 2) for x in range(9)]
+        faces = [(y * 9 + x, y * 9 + x + 1, (y + 1) * 9 + x + 1, (y + 1) * 9 + x)
+                 for y in range(2) for x in range(8)]
+        data.from_pydata(vertices, [], faces)
+        obj = S['obj'] = bpy.data.objects.new("Rail", data)
+        bpy.context.collection.objects.link(obj)
+        obj.select_set(True)
+        bpy.context.view_layer.objects.active = obj
+        bpy.ops.object.mode_set(mode='EDIT')
+        bpy.ops.mesh.select_mode(type='FACE')
+        bpy.ops.mesh.select_all(action='DESELECT')
+        bpy.ops.wm.tool_set_by_id(name='builtin.select_box')
+        bpy.ops.view3d.view_all()
+    yield lambda: None
+
+    first, last = Vector((1.5, .5, 0)), Vector((6.5, .5, 0))
+    yield lambda: move(first)
+    yield lambda: press('LEFTMOUSE', first)
+    yield lambda: None
+    assert selected_faces() == {1}, selected_faces()
+    yield lambda: move(last)
+    yield lambda: double_click('DOUBLE_CLICK_ADD')
+    yield lambda: None
+    assert selected_faces() == set(range(1, 7)), selected_faces()
+    print("PASS Shift+double-click selects the entire interval of faces on one side of a rail", flush=True)
+    yield lambda: press('Z', first)
+    yield lambda: None
+    S['obj'] = bpy.context.edit_object
+    assert selected_faces() == {1}, selected_faces()
+    print("PASS one Z undoes the path selection", flush=True)
+
+    # The first press of a double-click can already add the destination with some keymaps.
+    yield lambda: press('LEFTMOUSE', last, shift=True)
+    yield lambda: None
+    assert selected_faces() == {1, 6}, selected_faces()
+    yield lambda: double_click('DOUBLE_CLICK_ADD')
+    yield lambda: None
+    assert selected_faces() == set(range(1, 7)), selected_faces()
+    print("PASS path selection also works when the first click added the endpoint", flush=True)
+
+    from uv_workbench import selection_path
+    with bpy.context.temp_override(area=view, region=topology.window_region(view)):
+        bpy.ops.mesh.select_mode(type='VERT')
+        bpy.ops.mesh.select_all(action='DESELECT')
+        bm = bmesh.from_edit_mesh(S['obj'].data)
+        bm.verts.ensure_lookup_table()
+        for index in (1, 6):
+            bm.verts[index].select_set(True)
+        bmesh.update_edit_mesh(S['obj'].data)
+        selection_path.between_selected(bpy.context)
+        assert {v.index for v in bm.verts if v.select} == set(range(1, 7))
+        bpy.ops.mesh.select_mode(type='EDGE')
+        bpy.ops.mesh.select_all(action='DESELECT')
+        bm = bmesh.from_edit_mesh(S['obj'].data)
+        rail_edges = {min(v.index for v in e.verts): e for e in bm.edges if all(v.index < 9 for v in e.verts)}
+        for index in (1, 6):
+            rail_edges[index].select_set(True)
+        bmesh.update_edit_mesh(S['obj'].data)
+        selection_path.between_selected(bpy.context)
+        assert {e for e in bm.edges if e.select} == {rail_edges[i] for i in range(1, 7)}
+    print("PASS Select Between fills vertex and edge intervals without a selection history", flush=True)
+    print("RESULT pick piece and select between passed", flush=True)
     os._exit(0)
 
 

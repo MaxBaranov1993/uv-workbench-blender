@@ -29,6 +29,11 @@ def keyboard_profile_set(settings, value):
     settings.navigation_hotkeys = bool(value)
 
 
+def update_pivot_pin(settings, context):
+    from .pivot import pin_changed
+    pin_changed(settings, context)
+
+
 def update_shelf(_settings, context):
     if context.screen:
         for area in context.screen.areas:
@@ -90,9 +95,43 @@ class UVW_Settings(bpy.types.PropertyGroup):
 
     pivot_source: EnumProperty(name="Pivot Source", items=options(('SELECTION', 'Selection'), ('AREA', 'UV Area')))
     d_point_target: EnumProperty(name="Hold D Edits", items=(
-        ('ANCHOR', "Anchor Point", "Drag the anchor used for UV rotation and scaling"),
-        ('ORIGIN', "Origin", "Drag the reference point used by Move to Origin"),
-    ), default='ANCHOR')
+        # Numbered: files saved before 1.13 keep their choice (Anchor Point was 0, Origin 1).
+        ('BOTH', "Anchor + Origin", "Drag the anchor and the origin together, like Maya's single pivot", 2),
+        ('ANCHOR', "Anchor Point", "Drag the anchor used for UV rotation and scaling", 0),
+        ('ORIGIN', "Origin", "Drag the reference point used by Move to Origin", 1),
+    ), default='BOTH')
+
+    # 3D View: Maya selection and pivots (select_through.py, pivot.py)
+    camera_based_selection: BoolProperty(
+        name="Camera-Based Selection", default=False,
+        description="Marquee and lasso select only what the camera sees. Off (Maya's default): components "
+                    "behind the surface and back-facing ones are selected too")
+    select_whole_face: BoolProperty(
+        name="Select Whole Faces", default=True,
+        description="Maya's Select faces with: Whole face. The marquee takes every face it touches. "
+                    "Off: the centre of the face has to be inside the marquee")
+    pivot_origin: BoolProperty(
+        name="D Also Moves the Origin", default=True,
+        description="Edit Mode: hold D and click to set the manipulator pivot and the object's origin together. "
+                    "Off: only the manipulator pivot, like Maya's component pivot")
+    pivot_pin: BoolProperty(
+        name="Pin Component Pivot", default=False, update=update_pivot_pin,
+        description="Keep the pivot placed with D when the selection changes. Off (Maya's default): the "
+                    "manipulator returns to the selection")
+    pivot_snap_position: BoolProperty(
+        name="Snap Pivot Position", default=True,
+        description="D + click puts the pivot on the vertex, the middle of the edge or the centre of the face "
+                    "under the pointer. Off: on the exact point of the surface")
+    pivot_snap_orientation: BoolProperty(
+        name="Snap Pivot Orientation", default=True,
+        description="Edit Mode: D + click also aligns the manipulator axes to the clicked component")
+    pivot3d_custom: BoolProperty(options={'HIDDEN'})
+    pivot3d_position: BoolProperty(options={'HIDDEN'})
+    pivot3d_mode: StringProperty(default='BOUNDING_BOX_CENTER', options={'HIDDEN'})
+    pivot3d_cursor: FloatVectorProperty(size=16, options={'HIDDEN'})
+    pivot3d_matrix: FloatVectorProperty(size=16, options={'HIDDEN'})
+    pivot3d_orientation: StringProperty(options={'HIDDEN'})
+    pivot3d_checked: BoolProperty(options={'HIDDEN'})
     pivot_anchor: IntProperty(default=-1, min=-1, max=8)
     custom_anchor_active: BoolProperty()
     custom_anchor_uv: FloatVectorProperty(size=2)

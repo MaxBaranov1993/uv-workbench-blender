@@ -63,7 +63,8 @@ def steps():
     other = start[0] - 60, start[1] - 55
     initial_origin = tuple(settings.origin_uv)
     initial = snapshot()
-    assert settings.d_point_target == 'ANCHOR'
+    assert settings.d_point_target == 'BOTH', "D moves the anchor and the origin together by default"
+    settings.d_point_target = 'ANCHOR'
 
     yield lambda: emit(area, 'D', 'PRESS', start)
     assert interaction._POINT_EDITS
@@ -104,6 +105,25 @@ def steps():
     assert close(settings.origin_uv, expected_origin) and not interaction._POINT_EDITS
     assert not ctx.window_manager.uv_workbench_tool_running
     print("PASS Escape discards the preview and releases the tool", flush=True)
+
+    settings.d_point_target = 'BOTH'
+    yield lambda: emit(area, 'D', 'PRESS', start)
+    yield lambda: emit(area, 'LEFTMOUSE', 'PRESS', start)
+    yield lambda: emit(area, 'MOUSEMOVE', 'NOTHING', other)
+    yield lambda: emit(area, 'LEFTMOUSE', 'RELEASE', other)
+    yield lambda: emit(area, 'D', 'RELEASE', other)
+    both = region.view2d.region_to_view(*other)
+    assert close(settings.origin_uv, both) and close(settings.pivot_uv, both) and settings.custom_anchor_active
+    assert close(area.spaces.active.cursor_location, both) and area.spaces.active.pivot_point == 'CURSOR'
+    assert snapshot() == initial and not interaction._POINT_EDITS
+    print("PASS D in Anchor + Origin mode (the default) places both on the same point", flush=True)
+    settings.d_point_target = 'ANCHOR'
+    yield lambda: emit(area, 'D', 'PRESS', start)
+    yield lambda: emit(area, 'LEFTMOUSE', 'PRESS', start)
+    yield lambda: emit(area, 'MOUSEMOVE', 'NOTHING', target)
+    yield lambda: emit(area, 'LEFTMOUSE', 'RELEASE', target)
+    yield lambda: emit(area, 'D', 'RELEASE', target)
+    settings.origin_uv = expected_origin
 
     def rotate_around_d_anchor():
         with ctx.temp_override(area=area, region=region):

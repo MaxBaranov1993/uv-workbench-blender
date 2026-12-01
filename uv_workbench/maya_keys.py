@@ -12,6 +12,8 @@ import bmesh
 import bpy
 from bpy.props import StringProperty
 
+from . import selection_path, viewport_shells
+
 SMOOTH_MODIFIER = "Maya Smooth Preview"
 _PREVIEW_STATE = "_uvw_smooth_preview"
 _HOLDS = {}
@@ -91,6 +93,8 @@ def restore_holds(scene=None):
 def hotkeys_changed(settings):
     if not settings.navigation_hotkeys:
         restore_holds(settings.id_data)
+        from . import pivot
+        pivot.end_editing(settings.id_data)
 
 
 def smooth_preview(context, level):
@@ -191,6 +195,23 @@ def toggle_soft(context):
         tools.use_proportional_edit = not tools.use_proportional_edit
 
 
+def move_tool(context):
+    result = call('wm.tool_set_by_id', name='builtin.move')
+    if 'FINISHED' not in result:
+        return result
+
+    space = context.space_data
+    space.show_gizmo = True
+    space.show_gizmo_tool = True
+    tools = context.tool_settings
+    settings = context.scene.uv_workbench
+    if (context.mode in {'OBJECT', 'EDIT_MESH'} and tools.transform_pivot_point == 'CURSOR'
+            and not (settings.pivot3d_custom and settings.pivot3d_position)):
+        # A cursor pivot from an older file can leave the Move arrows off-screen.
+        tools.transform_pivot_point = 'BOUNDING_BOX_CENTER'
+    return result
+
+
 def gizmo_size(context, step):
     view = context.preferences.view
     view.gizmo_size = max(10, min(200, view.gizmo_size + step))
@@ -231,10 +252,15 @@ def pick_piece(context, how='SET'):
     return call('mesh.select_linked_pick', True, deselect=how == 'REMOVE', delimit=set())
 
 
-def double_click(context, extend=False):
+def double_click(context, extend=False, event=None):
     """Maya double-click: faces → the whole piece under the pointer; edges and vertices → the loop."""
     vertex, edge, face = context.tool_settings.mesh_select_mode
     if face and not (vertex or edge):
+        if extend and event is not None and not viewport_shells.enabled(context):
+            coords = (event.mouse_region_x, event.mouse_region_y)
+            if selection_path.pick_face_path(context, coords):
+                bpy.ops.ed.undo_push(message="Select Between")
+                return {'FINISHED'}
         return pick_piece(context, 'ADD' if extend else 'SET')
     return call('mesh.loop_select', True, extend=False, deselect=False, toggle=extend)
 
@@ -252,7 +278,7 @@ ACTIONS = {
     'SOFT': toggle_soft, 'GIZMO_UP': lambda c: gizmo_size(c, 10), 'GIZMO_DOWN': lambda c: gizmo_size(c, -10),
     'F8': toggle_component, 'SELECT_NONE': lambda c: select(c, 'DESELECT'),
     'SELECT_INVERT': lambda c: select(c, 'INVERT'), 'SELECT_ALL': lambda c: select(c, 'SELECT'),
-    'DOUBLE_CLICK': double_click, 'DOUBLE_CLICK_ADD': lambda c: double_click(c, True),
+    'DOUBLE_CLICK': double_click,
     'PIECE_ADD': lambda c: pick_piece(c, 'ADD'), 'PIECE_REMOVE': lambda c: pick_piece(c, 'REMOVE'),
     'PIECES': lambda c: call('mesh.select_linked', invoke=False, delimit=set()),
 }
@@ -305,11 +331,16 @@ class UVW_OT_maya_key(bpy.types.Operator):
             if self.action == 'HOLD':
                 if event is None:
                     return {'CANCELLED'}
-                if (event.type == 'D' and context.mode == 'EDIT_MESH' and context.area
-                        and context.area.type == 'VIEW_3D'):
-                    # Component mode: D edits the manipulator pivot (Affect Only Origins means nothing here).
-                    return bpy.ops.uv_workbench.pivot_point('INVOKE_DEFAULT')
+                if (event.type == 'D' and context.area and context.area.type == 'VIEW_3D'
+                        and context.mode in {'OBJECT', 'EDIT_MESH'}):
+                    # Maya Edit Pivot: the origin in Object Mode, the manipulator pivot (and origin) in Edit Mode.
+                    bpy.ops.uv_workbench.pivot_point('INVOKE_DEFAULT')
+                    return {'FINISHED'}
                 return self.start_hold(context, event)
+            if self.action == 'MOVE_TOOL':
+                return move_tool(context)
+            if self.action == 'DOUBLE_CLICK_ADD':
+                return double_click(context, extend=True, event=event)
             if self.op in DEFERRED:
                 # Rebuilding the screen from inside this key handler frees the area Blender is still
                 # dispatching to (Space twice crashed Blender 5.3). Run it on the next tick instead.
@@ -364,104 +395,6 @@ class UVW_OT_maya_key(bpy.types.Operator):
         return self.invoke(context, None)
 
 
-class UVW_OT_pivot_point(bpy.types.Operator):
-    """Maya D in component mode: hold D and click (or drag) to place the manipulator pivot, snapping to a vertex
-    near the pointer; release D to keep it. A short tap of D puts the pivot back on the selection"""
-    bl_idname = "uv_workbench.pivot_point"
-    bl_label = "Edit Pivot (D)"
-    bl_options = {'INTERNAL'}
-
-    @classmethod
-    def poll(cls, context):
-        return context.mode == 'EDIT_MESH' and context.area is not None and context.area.type == 'VIEW_3D'
-
-    def invoke(self, context, event):
-        import time
-        self.started = time.monotonic()
-        self.placed = False
-        self.dragging = False
-        self.area, self.region = context.area, context.region
-        self.area.header_text_set("Pivot  ·  LMB click or drag to place it (snaps to vertices)  ·  "
-                                  "release D to keep it  ·  tap D to reset to the selection")
-        context.window_manager.modal_handler_add(self)
-        return {'RUNNING_MODAL'}
-
-    def place(self, context, event):
-        from bpy_extras.view3d_utils import (location_3d_to_region_2d, region_2d_to_origin_3d,
-                                             region_2d_to_vector_3d)
-        from mathutils import Vector
-        region = next((r for r in self.area.regions if r.type == 'WINDOW'), None)
-        if region is None:
-            return
-        rv3d = self.area.spaces.active.region_3d
-        mouse = Vector((event.mouse_x - region.x, event.mouse_y - region.y))
-        origin = region_2d_to_origin_3d(region, rv3d, mouse)
-        direction = region_2d_to_vector_3d(region, rv3d, mouse)
-        graph = context.evaluated_depsgraph_get()
-        hit, location, _normal, index, obj, _matrix = context.scene.ray_cast(graph, origin, direction)
-        point = location if hit else None
-        # Snap to the nearest vertex of the hit face (Maya snaps the pivot to components).
-        if hit and obj is not None and obj.mode == 'EDIT' and obj.type == 'MESH':
-            import bmesh
-            bm = bmesh.from_edit_mesh(obj.data)
-            bm.faces.ensure_lookup_table()
-            if index < len(bm.faces):
-                radius = 14 * (context.preferences.system.ui_scale or 1.0)
-                best = None
-                for v in bm.faces[index].verts:
-                    world = obj.matrix_world @ v.co
-                    screen = location_3d_to_region_2d(region, rv3d, world)
-                    if screen is not None and (screen - mouse).length <= radius:
-                        if best is None or (screen - mouse).length < best[0]:
-                            best = ((screen - mouse).length, world)
-                if best is not None:
-                    point = best[1]
-        if point is None:
-            return
-        context.scene.cursor.location = point
-        context.tool_settings.transform_pivot_point = 'CURSOR'
-        self.placed = True
-        self.area.tag_redraw()
-
-    def finish(self, context):
-        try:
-            self.area.header_text_set(None)
-            self.area.tag_redraw()
-        except ReferenceError:
-            pass
-
-    def modal(self, context, event):
-        import time
-        if event.type == 'LEFTMOUSE':
-            if event.value == 'PRESS':
-                self.dragging = True
-                self.place(context, event)
-            elif event.value == 'RELEASE':
-                self.dragging = False
-            return {'RUNNING_MODAL'}
-        if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
-            if self.dragging:
-                self.place(context, event)
-                return {'RUNNING_MODAL'}
-            return {'PASS_THROUGH'}
-        if event.type == 'D' and event.value == 'RELEASE':
-            if not self.placed and time.monotonic() - self.started < .3:
-                context.tool_settings.transform_pivot_point = 'MEDIAN_POINT'  # tap: back on the selection
-            if self.placed:
-                bpy.ops.ed.undo_push(message="Edit Pivot")
-            self.finish(context)
-            return {'FINISHED'}
-        if event.type == 'D':
-            return {'RUNNING_MODAL'}  # key repeat while held
-        if event.type in {'ESC', 'WINDOW_DEACTIVATE'}:
-            self.finish(context)
-            return {'CANCELLED'}
-        return {'PASS_THROUGH'}
-
-    def cancel(self, context):
-        self.finish(context)
-
-
 # ------------------------------------------------------------------ key map
 
 def bind(items, keymap, key, value='PRESS', action='', op='', props=None, **mods):
@@ -502,7 +435,10 @@ def register_keymaps(config, items):
         bind(items, keymap, 'Z', op='ed.redo', shift=True)
         # Tools: Q select, W move (E and R stay Blender's extrude / rotate)
         bind(items, keymap, 'Q', op='wm.tool_set_by_id', props={'name': 'builtin.select_box'})
-        bind(items, keymap, 'W', op='wm.tool_set_by_id', props={'name': 'builtin.move'})
+        if keymap == uv:
+            bind(items, keymap, 'W', op='wm.tool_set_by_id', props={'name': 'builtin.move'})
+        else:
+            bind(items, keymap, 'W', action='MOVE_TOOL')
         # Selection: Alt+D none, Ctrl+Shift+I invert, Ctrl+Shift+A all, B soft selection
         bind(items, keymap, 'D', action='SELECT_NONE', alt=True)
         bind(items, keymap, 'I', action='SELECT_INVERT', ctrl=True, shift=True)
@@ -528,7 +464,7 @@ def register_keymaps(config, items):
                           (6, 'TEXTURED'), (7, 'LIGHTS')):
             for key in digits(n):
                 bind(items, keymap, key, action=action)
-        # Hold D: edit pivot (transform origins only)
+        # Hold D: Maya Edit Pivot (pivot.py)
         bind(items, keymap, 'D', action='HOLD')
         # Duplicate, maximize, playback, manipulator size, modeling tools
         bind(items, keymap, 'SPACE', op='screen.screen_full_area')
@@ -590,4 +526,4 @@ def register_keymaps(config, items):
     bind(items, uv, 'HOME', op='uv_workbench.frame', props={'operation': 'ALL'})
 
 
-classes = (UVW_OT_maya_key, UVW_OT_pivot_point)
+classes = (UVW_OT_maya_key,)

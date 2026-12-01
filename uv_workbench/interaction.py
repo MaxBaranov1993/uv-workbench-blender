@@ -351,7 +351,7 @@ def end_point_edits():
 
 def moving_origin(context):
     operator = _POINT_EDITS.get(context.window.as_pointer()) if context.window else None
-    return operator is not None and operator.area == context.area and operator.target == 'ORIGIN'
+    return operator is not None and operator.area == context.area and operator.target in {'ORIGIN', 'BOTH'}
 
 
 def point_on_selection(context):
@@ -409,14 +409,14 @@ class UVW_OT_hold_point(bpy.types.Operator):
         self.window_key = self.window.as_pointer()
         settings = self.scene.uv_workbench
         self.target = settings.d_point_target
-        self.point = point_on_selection(context) if self.target == 'ANCHOR' else tuple(settings.origin_uv)
+        self.point = tuple(settings.origin_uv) if self.target == 'ORIGIN' else point_on_selection(context)
         self.dragging = self.changed = False
         self.scale = context.preferences.system.ui_scale or 1.0
         self.handle = bpy.types.SpaceImageEditor.draw_handler_add(self.draw_marker, (), 'WINDOW', 'POST_PIXEL')
         _POINT_EDITS[self.window_key] = self
         self.manager.uv_workbench_tool_running = True
         self.manager.modal_handler_add(self)
-        name = "Anchor Point" if self.target == 'ANCHOR' else "Origin"
+        name = {'ANCHOR': "Anchor Point", 'ORIGIN': "Origin"}.get(self.target, "Anchor Point + Origin")
         self.area.header_text_set(f"{name}  ·  Drag with LMB  ·  Release D to apply  ·  Esc to cancel")
         self.area.tag_redraw()
         return {'RUNNING_MODAL'}
@@ -433,7 +433,7 @@ class UVW_OT_hold_point(bpy.types.Operator):
         gpu.state.depth_test_set('NONE')
         try:
             shader.bind()
-            color = (.53, .84, 1., 1.) if self.target == 'ANCHOR' else (1., .79, .13, 1.)
+            color = (1., .79, .13, 1.) if self.target == 'ORIGIN' else (.53, .84, 1., 1.)
             for width, rgba in ((4, (0., 0., 0., 1.)), (2, color)):
                 gpu.state.line_width_set(width)
                 shader.uniform_float('color', rgba)
@@ -455,10 +455,10 @@ class UVW_OT_hold_point(bpy.types.Operator):
                 return {'RUNNING_MODAL'}
             if self.changed:
                 with context.temp_override(window=self.window, area=self.area, region=self.region):
-                    if self.target == 'ANCHOR':
+                    if self.target != 'ORIGIN':
                         remember_anchor_cursor(context)
                         command.place_anchor(context, self.point)
-                    else:
+                    if self.target != 'ANCHOR':
                         command.run(context, 'ORIGIN_SET', x=self.point[0], y=self.point[1])
                     # Ask Blender to capture the scene change with the operator's mesh undo step.
                     context.scene.update_tag()

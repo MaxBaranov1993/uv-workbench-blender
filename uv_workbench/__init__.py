@@ -3,7 +3,7 @@
 bl_info = {
     "name": "UV Workbench",
     "author": "UV Workbench contributors",
-    "version": (1, 12, 3),
+    "version": (1, 13, 4),
     "blender": (5, 2, 0),
     "location": "3D View and UV Editor > Tool Header / Right Mouse / Sidebar",
     "description": "UV editing, modeling tools, and context-sensitive marking menus",
@@ -19,12 +19,12 @@ from bpy.props import BoolProperty, PointerProperty
 # F3 → Reload Scripts re-imports only this file; reload the submodules too (dependencies first),
 # otherwise the old panel and menu code keeps running until Blender restarts.
 for _name in ("settings", "topology", "edit", "projection", "command", "interaction", "icons", "uv_qa", "ui", "uv_sets", "modeling",
-              "viewport_shells", "mesh_extras", "cut_loops", "cut_path", "multicut", "mm_engine", "marking", "mm_menus", "navigation", "sidebar", "maya_keys", "paint_select", "same_geometry", "merge_shells", "select_guard", "shelf"):
+              "viewport_shells", "selection_path", "mesh_extras", "cut_loops", "cut_path", "multicut", "pivot", "mm_engine", "marking", "mm_menus", "navigation", "sidebar", "maya_keys", "paint_select", "same_geometry", "merge_shells", "select_guard", "select_through", "shelf"):
     _module = sys.modules.get(f"{__name__}.{_name}")
     if _module is not None:
         importlib.reload(_module)
 
-from . import (command, icons, interaction, marking, maya_keys, mesh_extras, modeling, multicut, select_guard, navigation, paint_select, settings, shelf, sidebar,
+from . import (command, icons, interaction, marking, maya_keys, mesh_extras, modeling, multicut, pivot, select_guard, select_through, navigation, paint_select, settings, shelf, sidebar,
                ui, uv_sets, uv_qa, viewport_shells)
 
 
@@ -32,7 +32,7 @@ _CLASSES = (
     icons.UVW_AddonPreferences, settings.UVW_Preset, settings.UVW_Settings, command.UVW_OT_command, command.UVW_OT_mode,
     command.UVW_OT_presets, interaction.UVW_OT_mouse_select, interaction.UVW_OT_tool, uv_sets.UVW_OT_uv_set,
     viewport_shells.UVW_OT_viewport_shell_select, interaction.UVW_OT_hold_point,
-) + mesh_extras.classes + multicut.classes + uv_qa.classes + ui.classes + modeling.classes + marking.classes + navigation.classes + maya_keys.classes + paint_select.classes + shelf.classes
+) + mesh_extras.classes + multicut.classes + uv_qa.classes + ui.classes + modeling.classes + marking.classes + navigation.classes + maya_keys.classes + paint_select.classes + pivot.classes + select_through.classes + shelf.classes
 _KEYMAPS = []
 
 
@@ -43,6 +43,7 @@ def register_keymaps():
     # Maya hotkeys first: items added later with head=True are evaluated before them.
     maya_keys.register_keymaps(config, _KEYMAPS)
     paint_select.register_keymaps(config, _KEYMAPS)
+    select_through.register_keymaps(config, _KEYMAPS)
     km = config.keymaps.new(name="UV Editor", space_type='EMPTY')
     item = km.keymap_items.new("uv_workbench.hold_point", 'D', 'PRESS', head=True)
     _KEYMAPS.append((km, item))
@@ -108,11 +109,14 @@ def register():
     sidebar.register()
     shelf.register()
     select_guard.register()
+    pivot.register()
 
 
 def unregister():
     interaction.end_point_edits()
     maya_keys.restore_holds()
+    select_through.end_all()
+    pivot.unregister()
     select_guard.unregister()
     shelf.unregister()
     sidebar.unregister()

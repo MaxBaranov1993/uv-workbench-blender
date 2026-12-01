@@ -964,7 +964,13 @@ class MarkingModal:
 
 
 _PENDING = []
+_SKIP_UNDO = []
 ERRORS = (ValueError, RuntimeError, TypeError, KeyError, AttributeError, IndexError)
+
+
+def skip_undo():
+    """Called by a menu item that recorded its undo step itself, or changed nothing that undo stores."""
+    _SKIP_UNDO.append(True)
 
 
 def error_text(error):
@@ -983,9 +989,13 @@ class UVW_OT_mm_run(bpy.types.Operator):
         if not _PENDING:
             return {'CANCELLED'}
         fn = _PENDING.pop()
+        _SKIP_UNDO.clear()
         try:
             fn(context)
         except ERRORS as error:
             self.report({'WARNING'}, f"{self.label}: {error_text(error)}")
             return {'CANCELLED'}
+        if _SKIP_UNDO:
+            _SKIP_UNDO.clear()
+            return {'CANCELLED'}  # no second undo step
         return {'FINISHED'}

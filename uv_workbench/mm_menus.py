@@ -9,8 +9,9 @@ Radial positions and item order follow those files; each command maps to its Ble
 import bmesh
 import bpy
 
-from . import command, marking, viewport_shells
-from .mm_engine import DIVIDER, Item, Menu
+from . import command, marking, pivot, viewport_shells
+from . import selection_path
+from .mm_engine import DIVIDER, Item, Menu, skip_undo
 from .topology import selection_mode, uv_area, window_region
 
 
@@ -303,7 +304,7 @@ def object_context_items(context, obj, section):
                  act("Bounding Box", 'BOUNDS', checked=obj.display_type == 'BOUNDS'),
                  object_op("Freeze Transformations", 'object.transform_apply', location=True, rotation=True, scale=True),
                  object_op("Reset Transformations", 'object.location_clear'),
-                 object_op("Center Pivot", 'object.origin_set', type='ORIGIN_GEOMETRY'),
+                 pivot_command("Center Pivot", 'CENTER'),
                  Item("Display Local Axis", lambda c: setattr(obj, 'show_axis', not obj.show_axis),
                       checked=obj.show_axis)]
     elif section == 'UV_SETS':
@@ -355,6 +356,8 @@ def object_menu(context, obj):
         Item("Isolate Select", c('uv_workbench.isolate')), DIVIDER,
         act("Select Similar", 'SIMILAR', option=similar_option), DIVIDER,
         act("Make Live", 'SNAP', checked=tools.use_snap and 'FACE_PROJECT' in tools.snap_elements), DIVIDER,
+        pivot_command("Center Pivot", 'CENTER'), sub("Pivot", pivot_menu),
+        toggle("Camera-Based Selection", lambda c: c.scene.uv_workbench, 'camera_based_selection'), DIVIDER,
         sub("DG Traversal", section('TRAVERSAL')), sub("Inputs", section('INPUTS')),
         sub("Outputs", section('OUTPUTS')),
     ]
@@ -373,6 +376,36 @@ def object_menu(context, obj):
     native = "VIEW3D_MT_edit_mesh_context_menu" if context.mode == 'EDIT_MESH' else "VIEW3D_MT_object_context_menu"
     linear += [DIVIDER, Item("Blender Context Menu", c('wm.call_menu', name=native))]
     return Menu(radial, linear)
+
+
+def pivot_command(label, action):
+    def run(context):
+        # In Edit Mode the command records its own undo step (see pivot.set_origins) or only changes tool state.
+        if 'CANCELLED' in call('uv_workbench.pivot', action=action):
+            skip_undo()
+    return Item(label, run)
+
+
+def pivot_menu(context):
+    """Pivot commands: RMB while D is held, and RMB → Pivot.
+
+    The directions follow Maya's Edit Pivot marking menu (buildObjectMenuItemsNow.mel). Maya's Exit (E) and
+    Show Orientation Handle (W) have no meaning here (releasing D leaves the mode, Blender's manipulator has no
+    such handle): Center Pivot and Bake Pivot take their places."""
+    owner = lambda c: c.scene.uv_workbench
+    run = pivot_command
+    s = owner(context)
+    # Radial items have no check box: the state is part of the label.
+    switch = lambda label, prop: toggle(("✓ " if getattr(s, prop) else "") + label, owner, prop)
+    radial = {'N': switch("Pin Component Pivot", 'pivot_pin'),
+              'S': run("Reset Pivot", 'RESET'),
+              'NE': switch("Snap Pivot Position", 'pivot_snap_position'),
+              'NW': switch("Snap Pivot Orientation", 'pivot_snap_orientation'),
+              'SE': run("Reset Pivot Position", 'RESET_POSITION'),
+              'SW': run("Reset Pivot Orientation", 'RESET_ORIENTATION'),
+              'E': run("Center Pivot", 'CENTER'),
+              'W': run("Bake Pivot (Origin to Pivot)", 'BAKE')}
+    return Menu(radial, [toggle("D Also Moves the Origin (Edit Mode)", owner, 'pivot_origin')])
 
 
 def empty_menu(context):
@@ -691,6 +724,7 @@ def convert_3d(context):
         'NE': sub("Grow Selection", Menu({'NE': op("Grow", 'mesh.select_more'),
                                           'N': Item("Grow Along Loop", along_loop(True))})),
     }, [
+        Item("Select Between", selection_path.between_selected),
         op("To Face Path", 'mesh.shortest_path_select', use_face_step=True),
         act("To UV Shell", 'CONVERT', 'SHELL'),
         op("To Shell", 'mesh.select_linked', delimit=set()),
@@ -980,6 +1014,8 @@ def build(context, event, variant):
         _UV_POINT[:] = context.region.view2d.region_to_view(event.mouse_region_x, event.mouse_region_y)
         return {'MAIN': uv_main, 'TOOLS': uv_tools, 'CONVERT': uv_convert}[variant](context)
     key = marking.target_key(context)
+    if variant == 'MAIN' and pivot.editing(context.window):
+        return pivot_menu(context)  # RMB while D is held
     if variant == 'MAIN':
         obj = marking.object_at(context, event)
         if obj is None and context.mode == 'EDIT_MESH':
