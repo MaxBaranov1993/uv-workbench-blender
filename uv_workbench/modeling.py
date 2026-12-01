@@ -328,7 +328,10 @@ class UVW_OT_target_weld(bpy.types.Operator):
         self.finish(True)
 
     def modal(self, context, event):
-        if context.mode != 'EDIT_MESH' or event.type == 'WINDOW_DEACTIVATE':
+        if event.type == 'WINDOW_DEACTIVATE':
+            self.source = None
+            return {'PASS_THROUGH'}
+        if context.mode != 'EDIT_MESH':
             return self.finish(True)
         try:
             if not self.bm.is_valid:
