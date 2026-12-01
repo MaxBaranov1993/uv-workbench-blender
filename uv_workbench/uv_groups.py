@@ -36,6 +36,8 @@ PALETTE = ((.25, .70, 1.0), (1.0, .62, .20), (.45, .85, .40), (.95, .40, .55), (
            (.30, .85, .80), (.90, .50, .90))
 _HANDLE = []
 _DRAWING = {}  # window pointer → running UVW_OT_uv_group_draw
+_EDITING = {}  # window pointer → running UVW_OT_uv_group_edit
+SNAP_TOL = 1e-4  # UV tolerance for considering two group borders touching/linked
 
 
 # ------------------------------------------------------------------ groups
@@ -526,12 +528,398 @@ def best_group(context, mesh, nodes):
     return best[1] if best else None
 
 
+# ------------------------------------------------------------------ interactive editing & snapping
+
+def snap_targets(context, skip_indices=()):
+    """Snap lines along U and V: tile borders, tile centre, and every other visible group's edges and centre."""
+    s = context.scene.uv_workbench
+    skip = set(skip_indices)
+    u_borders = [0.0, 1.0]
+    v_borders = [0.0, 1.0]
+    u_centers = [0.5]
+    v_centers = [0.5]
+    for index, group in enumerate(s.uv_groups):
+        if index in skip or not group.show:
+            continue
+        u0, v0, u1, v1 = rect_of(group, margin=False)
+        u_borders.extend((u0, u1))
+        v_borders.extend((v0, v1))
+        u_centers.append((u0 + u1) * .5)
+        v_centers.append((v0 + v1) * .5)
+    return (u_borders, u_centers), (v_borders, v_centers)
+
+
+def snap_axis(value, borders, centers, to_px, px_value, reach, grid_step=0.0, free=False):
+    """Snap one U or V coordinate. Returns (snapped_value, guide_or_None)."""
+    if free:
+        return value, None
+    if grid_step > 0.0:
+        snapped = round(value / grid_step) * grid_step
+        return snapped, snapped
+    candidates = list(borders)
+    nearest_tile = float(round(value))
+    if nearest_tile not in candidates:
+        candidates.append(nearest_tile)
+    best = None
+    best_px = reach + 1.0
+    for line in candidates:
+        dist = abs(to_px(line) - px_value)
+        if dist <= reach and dist < best_px:
+            best, best_px = line, dist
+    if best is not None:
+        return best, best
+    for line in centers:
+        dist = abs(to_px(line) - px_value)
+        if dist <= reach * .75 and dist < best_px:
+            best, best_px = line, dist
+    return (best, best) if best is not None else (value, None)
+
+
+def snap_move_rect(u0, v0, u1, v1, du, dv, u_targets, v_targets, view, reach, grid_step=0.0, free=False):
+    """Translate (u0, v0, u1, v1) by (du, dv) with docking of BOTH opposite edges onto neighbours / tile / grid.
+
+    Returns (new_u0, new_v0, new_u1, new_v1, guides_u, guides_v) while keeping exact width and height."""
+    mu0, mv0, mu1, mv1 = u0 + du, v0 + dv, u1 + du, v1 + dv
+    if free:
+        return mu0, mv0, mu1, mv1, (), ()
+    width, height = u1 - u0, v1 - v0
+
+    def solve_axis(a0, a1, targets, axis):
+        borders, centers = targets
+        to_px = (lambda val: view.view_to_region(val, mv0, clip=False)[0]) if axis == 0 else (
+            lambda val: view.view_to_region(mu0, val, clip=False)[1])
+        if grid_step > 0.0:
+            s0 = round(a0 / grid_step) * grid_step
+            s1 = round(a1 / grid_step) * grid_step
+            delta = (s0 - a0) if abs(s0 - a0) <= abs(s1 - a1) else (s1 - a1)
+            na0, na1 = a0 + delta, a1 + delta
+            guides = [s0] if abs(s0 - a0) <= abs(s1 - a1) else [s1]
+            return na0, na1, tuple(guides)
+        lines = list(borders)
+        for edge in (a0, a1):
+            tile = float(round(edge))
+            if tile not in lines:
+                lines.append(tile)
+        best_delta = None
+        best_px = reach + 1.0
+        for edge in (a0, a1):
+            px = to_px(edge)
+            for line in lines:
+                dist = abs(to_px(line) - px)
+                if dist <= reach and dist < best_px:
+                    best_px = dist
+                    best_delta = line - edge
+        if best_delta is None:
+            mid = (a0 + a1) * .5
+            px = to_px(mid)
+            for line in centers:
+                dist = abs(to_px(line) - px)
+                if dist <= reach * .75 and dist < best_px:
+                    best_px = dist
+                    best_delta = line - mid
+        if best_delta is None:
+            return a0, a1, ()
+        na0, na1 = a0 + best_delta, a1 + best_delta
+        all_lines = set(lines) | set(centers)
+        guides = sorted({line for line in all_lines
+                         if abs(na0 - line) <= 1e-5 or abs(na1 - line) <= 1e-5
+                         or abs((na0 + na1) * .5 - line) <= 1e-5})
+        return na0, na1, tuple(guides)
+
+    nu0, nu1, gu = solve_axis(mu0, mu1, u_targets, 0)
+    nv0, nv1, gv = solve_axis(mv0, mv1, v_targets, 1)
+    # Guard floating-point drift on width/height.
+    return nu0, nv0, nu0 + width, nv0 + height, gu, gv
+
+
+def linked_neighbors(groups, active_index, handle, rect, tol=SNAP_TOL):
+    """Other visible groups that share an edge with the dragged handle(s) of the active group.
+
+    Returns a list of (group_index, attr_name, orig_rect) for every touching border."""
+    u0, v0, u1, v1 = rect
+    checks = []
+    if 'L' in handle or handle in {'SW', 'NW'}:
+        checks.append((0, u0))
+    if 'R' in handle or handle in {'SE', 'NE'}:
+        checks.append((0, u1))
+    if 'B' in handle or handle in {'SW', 'SE'}:
+        checks.append((1, v0))
+    if 'T' in handle or handle in {'NW', 'NE'}:
+        checks.append((1, v1))
+    found = []
+    for index, group in enumerate(groups):
+        if index == active_index or not group.show:
+            continue
+        gu0, gv0, gu1, gv1 = rect_of(group, margin=False)
+        for axis, value in checks:
+            if axis == 0:
+                if abs(gu0 - value) <= tol and not (gv1 < v0 - tol or gv0 > v1 + tol):
+                    found.append((index, 'u_min', (gu0, gv0, gu1, gv1)))
+                if abs(gu1 - value) <= tol and not (gv1 < v0 - tol or gv0 > v1 + tol):
+                    found.append((index, 'u_max', (gu0, gv0, gu1, gv1)))
+            else:
+                if abs(gv0 - value) <= tol and not (gu1 < u0 - tol or gu0 > u1 + tol):
+                    found.append((index, 'v_min', (gu0, gv0, gu1, gv1)))
+                if abs(gv1 - value) <= tol and not (gu1 < u0 - tol or gu0 > u1 + tol):
+                    found.append((index, 'v_max', (gu0, gv0, gu1, gv1)))
+    return found
+
+
+def hit_test_region(region, rect, mx, my, scale=1.0):
+    """Which handle of rect is under region-local pixel (mx, my)?
+
+    Returns one of 'SW', 'SE', 'NE', 'NW', 'L', 'R', 'B', 'T', 'MOVE', or None."""
+    corners = region_corners(region, rect)
+    x0 = min(c[0] for c in corners)
+    x1 = max(c[0] for c in corners)
+    y0 = min(c[1] for c in corners)
+    y1 = max(c[1] for c in corners)
+    corner_r = 11.0 * scale
+    edge_r = 9.0 * scale
+    arrow_r = 14.0 * scale
+    for name, cx, cy in (('SW', x0, y0), ('SE', x1, y0), ('NE', x1, y1), ('NW', x0, y1)):
+        if (mx - cx) ** 2 + (my - cy) ** 2 <= corner_r ** 2:
+            return name
+    xm, ym = (x0 + x1) * .5, (y0 + y1) * .5
+    for name, cx, cy in (('L', x0, ym), ('R', x1, ym), ('B', xm, y0), ('T', xm, y1)):
+        if (mx - cx) ** 2 + (my - cy) ** 2 <= arrow_r ** 2:
+            return name
+    if y0 - edge_r <= my <= y1 + edge_r:
+        if abs(mx - x0) <= edge_r:
+            return 'L'
+        if abs(mx - x1) <= edge_r:
+            return 'R'
+    if x0 - edge_r <= mx <= x1 + edge_r:
+        if abs(my - y0) <= edge_r:
+            return 'B'
+        if abs(my - y1) <= edge_r:
+            return 'T'
+    if x0 <= mx <= x1 and y0 <= my <= y1:
+        return 'MOVE'
+    return None
+
+
+def nudge_region(groups, active_index, du, dv, mode='MOVE', link=False):
+    """Nudge active group by (du, dv) in UV space: mode is 'MOVE', 'MAX' (right/top), or 'MIN' (left/bottom).
+
+    Returns set of affected group uids."""
+    group = groups[active_index]
+    u0, v0, u1, v1 = rect_of(group, margin=False)
+    touched = {group.uid}
+    if mode == 'MOVE':
+        group.u_min, group.v_min, group.u_max, group.v_max = u0 + du, v0 + dv, u1 + du, v1 + dv
+        return touched
+    handle = ""
+    if mode == 'MAX':
+        if abs(du) > 0.0:
+            handle += 'R'
+        if abs(dv) > 0.0:
+            handle += 'T'
+    elif mode == 'MIN':
+        if abs(du) > 0.0:
+            handle += 'L'
+        if abs(dv) > 0.0:
+            handle += 'B'
+    links = linked_neighbors(groups, active_index, handle, (u0, v0, u1, v1)) if link and handle else []
+    nu0, nv0, nu1, nv1 = u0, v0, u1, v1
+    if mode == 'MAX':
+        nu1 = max(u0 + MIN_REGION, u1 + du)
+        nv1 = max(v0 + MIN_REGION, v1 + dv)
+    else:
+        nu0 = min(u1 - MIN_REGION, u0 + du)
+        nv0 = min(v1 - MIN_REGION, v0 + dv)
+    # Clamp against linked neighbours so none of them collapses below MIN_REGION.
+    for idx, attr, (gu0, gv0, gu1, gv1) in links:
+        if attr == 'u_min':
+            if mode == 'MAX':
+                nu1 = min(nu1, gu1 - MIN_REGION)
+            else:
+                nu0 = min(nu0, gu1 - MIN_REGION)
+        elif attr == 'u_max':
+            if mode == 'MAX':
+                nu1 = max(nu1, gu0 + MIN_REGION)
+            else:
+                nu0 = max(nu0, gu0 + MIN_REGION)
+        elif attr == 'v_min':
+            if mode == 'MAX':
+                nv1 = min(nv1, gv1 - MIN_REGION)
+            else:
+                nv0 = min(nv0, gv1 - MIN_REGION)
+        elif attr == 'v_max':
+            if mode == 'MAX':
+                nv1 = max(nv1, gv0 + MIN_REGION)
+            else:
+                nv0 = max(nv0, gv0 + MIN_REGION)
+    group.u_min, group.v_min, group.u_max, group.v_max = nu0, nv0, nu1, nv1
+    for idx, attr, _orig in links:
+        neighbor = groups[idx]
+        if attr in {'u_min', 'u_max'}:
+            setattr(neighbor, attr, nu1 if mode == 'MAX' else nu0)
+        else:
+            setattr(neighbor, attr, nv1 if mode == 'MAX' else nv0)
+        touched.add(neighbor.uid)
+    return touched
+
+
+def refit_groups(context, uids):
+    """Refit shells belonging to any group in uids into their updated regions (Edit Mode only)."""
+    if context.mode != 'EDIT_MESH' or not uids:
+        return 0
+    s = context.scene.uv_workbench
+    ensure_layers(context)
+    data = meshes(context, include_unselected=True)
+    count = 0
+    for group in s.uv_groups:
+        if group.uid not in uids:
+            continue
+        shells = [(mesh, mesh.islands[i][1], mesh.islands[i][0]) for mesh in data for i in members(mesh, group.uid)]
+        if shells:
+            try:
+                send(context, group, shells)
+                count += len(shells)
+            except ValueError:
+                pass
+    return count
+
+
 # ------------------------------------------------------------------ drawing
 
 def region_corners(region, rect):
     u0, v0, u1, v1 = rect
     to_region = region.view2d.view_to_region
     return [to_region(u, v, clip=False) for u, v in ((u0, v0), (u1, v0), (u1, v1), (u0, v1))]
+
+
+def _draw_square(shader, cx, cy, half, fill, border, scale):
+    verts = ((cx - half, cy - half), (cx + half, cy - half), (cx + half, cy + half), (cx - half, cy + half))
+    shader.uniform_float("color", fill)
+    batch_for_shader(shader, 'TRI_FAN', {'pos': verts}).draw(shader)
+    gpu.state.line_width_set(1.5 * scale)
+    shader.uniform_float("color", border)
+    batch_for_shader(shader, 'LINE_STRIP', {'pos': verts + verts[:1]}).draw(shader)
+
+
+def _draw_double_arrow(shader, cx, cy, horizontal, fill, border, scale, active=False):
+    """Crisp double-headed resize arrow centred at (cx, cy) with dark backing for contrast on any texture."""
+    span = (11.0 if active else 9.0) * scale
+    head = (5.0 if active else 4.2) * scale
+    wing = (4.2 if active else 3.5) * scale
+    # Backing pill for readability over busy trim textures.
+    pill_w = (span + 3.0 * scale) if horizontal else (wing + 3.5 * scale)
+    pill_h = (wing + 3.5 * scale) if horizontal else (span + 3.0 * scale)
+    pill = ((cx - pill_w, cy - pill_h), (cx + pill_w, cy - pill_h),
+            (cx + pill_w, cy + pill_h), (cx - pill_w, cy + pill_h))
+    shader.uniform_float("color", (0.08, 0.08, 0.10, 0.78 if active else 0.62))
+    batch_for_shader(shader, 'TRI_FAN', {'pos': pill}).draw(shader)
+    gpu.state.line_width_set(1.2 * scale)
+    shader.uniform_float("color", border)
+    batch_for_shader(shader, 'LINE_STRIP', {'pos': pill + pill[:1]}).draw(shader)
+    # Arrow shaft + two arrowheads.
+    if horizontal:
+        shaft = ((cx - span + head * .6, cy), (cx + span - head * .6, cy))
+        tris = (
+            (cx - span, cy), (cx - span + head, cy + wing), (cx - span + head, cy - wing),
+            (cx + span, cy), (cx + span - head, cy - wing), (cx + span - head, cy + wing),
+        )
+    else:
+        shaft = ((cx, cy - span + head * .6), (cx, cy + span - head * .6))
+        tris = (
+            (cx, cy - span), (cx - wing, cy - span + head), (cx + wing, cy - span + head),
+            (cx, cy + span), (cx + wing, cy + span - head), (cx - wing, cy + span - head),
+        )
+    gpu.state.line_width_set((2.2 if active else 1.8) * scale)
+    shader.uniform_float("color", fill)
+    batch_for_shader(shader, 'LINES', {'pos': shaft}).draw(shader)
+    batch_for_shader(shader, 'TRIS', {'pos': tris}).draw(shader)
+
+
+def _draw_edit_handles(shader, region, editor, group, scale):
+    """Draw corner squares, edge double-arrows, centre move crosshair, and snap alignment guide lines."""
+    rect = rect_of(group, margin=False)
+    corners = region_corners(region, rect)
+    x0 = min(c[0] for c in corners)
+    x1 = max(c[0] for c in corners)
+    y0 = min(c[1] for c in corners)
+    y1 = max(c[1] for c in corners)
+    xm, ym = (x0 + x1) * .5, (y0 + y1) * .5
+    hot = editor.drag_handle or editor.hover_handle
+    idle_fill = (0.96, 0.96, 0.98, 0.95)
+    hot_fill = (1.0, 0.88, 0.25, 1.0)
+    dark = (0.05, 0.05, 0.08, 0.95)
+
+    # Full-canvas snap alignment guide lines when docking to a neighbour, tile border, or grid.
+    view = region.view2d
+    for u in editor.guides_u:
+        gx = view.view_to_region(u, rect[1], clip=False)[0]
+        line = ((gx, 0.0), (gx, float(region.height)))
+        gpu.state.line_width_set(3.0 * scale)
+        shader.uniform_float("color", (0.0, 0.0, 0.0, 0.55))
+        batch_for_shader(shader, 'LINES', {'pos': line}).draw(shader)
+        gpu.state.line_width_set(1.5 * scale)
+        shader.uniform_float("color", (1.0, 0.85, 0.20, 0.95))
+        batch_for_shader(shader, 'LINES', {'pos': line}).draw(shader)
+    for v in editor.guides_v:
+        gy = view.view_to_region(rect[0], v, clip=False)[1]
+        line = ((0.0, gy), (float(region.width), gy))
+        gpu.state.line_width_set(3.0 * scale)
+        shader.uniform_float("color", (0.0, 0.0, 0.0, 0.55))
+        batch_for_shader(shader, 'LINES', {'pos': line}).draw(shader)
+        gpu.state.line_width_set(1.5 * scale)
+        shader.uniform_float("color", (1.0, 0.85, 0.20, 0.95))
+        batch_for_shader(shader, 'LINES', {'pos': line}).draw(shader)
+
+    # Highlight the specific edge(s) being hovered or dragged.
+    edge_segs = {'L': ((x0, y0), (x0, y1)), 'R': ((x1, y0), (x1, y1)),
+                 'B': ((x0, y0), (x1, y0)), 'T': ((x0, y1), (x1, y1))}
+    active_edges = set()
+    if hot in edge_segs:
+        active_edges.add(hot)
+    elif hot == 'SW':
+        active_edges.update(('L', 'B'))
+    elif hot == 'SE':
+        active_edges.update(('R', 'B'))
+    elif hot == 'NE':
+        active_edges.update(('R', 'T'))
+    elif hot == 'NW':
+        active_edges.update(('L', 'T'))
+    elif hot == 'MOVE':
+        active_edges.update(('L', 'R', 'B', 'T'))
+    for edge in active_edges:
+        gpu.state.line_width_set(3.0 * scale)
+        shader.uniform_float("color", hot_fill)
+        batch_for_shader(shader, 'LINES', {'pos': edge_segs[edge]}).draw(shader)
+
+    # Edge double-arrow handles at the four midpoints.
+    for name, cx, cy, horiz in (('L', x0, ym, True), ('R', x1, ym, True),
+                                ('B', xm, y0, False), ('T', xm, y1, False)):
+        is_hot = (hot == name)
+        _draw_double_arrow(shader, cx, cy, horiz, hot_fill if is_hot else idle_fill,
+                           hot_fill if is_hot else dark, scale, active=is_hot)
+
+    # Corner squares.
+    for name, cx, cy in (('SW', x0, y0), ('SE', x1, y0), ('NE', x1, y1), ('NW', x0, y1)):
+        is_hot = (hot == name)
+        half = (6.0 if is_hot else 4.5) * scale
+        _draw_square(shader, cx, cy, half, hot_fill if is_hot else idle_fill, dark, scale)
+
+    # Centre move badge when the box has room.
+    if (x1 - x0) > 48 * scale and (y1 - y0) > 48 * scale:
+        is_hot = (hot == 'MOVE')
+        fill = hot_fill if is_hot else (0.95, 0.95, 0.98, 0.78)
+        arm = (9.0 if is_hot else 7.5) * scale
+        head = 3.5 * scale
+        wing = 2.6 * scale
+        gpu.state.line_width_set(1.6 * scale)
+        shader.uniform_float("color", fill)
+        batch_for_shader(shader, 'LINES', {'pos': ((xm - arm + head, ym), (xm + arm - head, ym),
+                                                   (xm, ym - arm + head), (xm, ym + arm - head))}).draw(shader)
+        tris = (
+            (xm - arm, ym), (xm - arm + head, ym + wing), (xm - arm + head, ym - wing),
+            (xm + arm, ym), (xm + arm - head, ym - wing), (xm + arm - head, ym + wing),
+            (xm, ym - arm), (xm - wing, ym - arm + head), (xm + wing, ym - arm + head),
+            (xm, ym + arm), (xm + wing, ym + arm - head), (xm - wing, ym + arm - head),
+        )
+        batch_for_shader(shader, 'TRIS', {'pos': tris}).draw(shader)
 
 
 def draw_groups():
@@ -542,7 +930,9 @@ def draw_groups():
     s = getattr(context.scene, "uv_workbench", None) if context.scene else None
     if s is None or not s.uv_groups_show:
         return
-    drawing = _DRAWING.get(context.window.as_pointer()) if context.window else None
+    win_ptr = context.window.as_pointer() if context.window else None
+    drawing = _DRAWING.get(win_ptr) if win_ptr is not None else None
+    editing = _EDITING.get(win_ptr) if win_ptr is not None else None
     preview = drawing.rect() if drawing is not None and drawing.region == region else None
     if not len(s.uv_groups) and preview is None:
         return
@@ -578,6 +968,12 @@ def draw_groups():
                 blf.shadow(font, 3, 0, 0, 0, .9)
                 blf.draw(font, name)
                 blf.disable(font, blf.SHADOW)
+        if editing is not None and editing.region == region and 0 <= s.uv_group_index < len(s.uv_groups):
+            active = s.uv_groups[s.uv_group_index]
+            if active.show:
+                gpu.state.blend_set('ALPHA')
+                shader.bind()
+                _draw_edit_handles(shader, region, editing, active, scale)
     finally:
         gpu.state.line_width_set(1.0)
         gpu.state.blend_set('NONE')
@@ -857,6 +1253,9 @@ class UVW_OT_uv_group_draw(bpy.types.Operator):
         self.area = context.area
         self.region = window_region(self.area)
         self.key = context.window.as_pointer()
+        existing = _EDITING.get(self.key)
+        if existing is not None:
+            existing.finish(context)
         self.start = self.end = None
         self.manager = context.window_manager
         _DRAWING[self.key] = self
@@ -933,6 +1332,10 @@ class UVW_OT_uv_group_draw(bpy.types.Operator):
         if not self.alive():  # the UV Editor was closed or turned into another editor
             self.finish(context)
             return {'CANCELLED', 'PASS_THROUGH'}
+        if event.type in {'WHEELUPMOUSE', 'WHEELDOWNMOUSE', 'MIDDLEMOUSE', 'TRACKPADPAN', 'TRACKPADZOOM'}:
+            return {'PASS_THROUGH'}  # navigation
+        if event.alt and event.type == 'RIGHTMOUSE':
+            return {'PASS_THROUGH'}  # Maya Alt+RMB zoom
         if event.type in {'ESC', 'RIGHTMOUSE', 'WINDOW_DEACTIVATE'}:
             self.finish(context)
             return {'CANCELLED'}
@@ -960,6 +1363,10 @@ class UVW_OT_uv_group_draw(bpy.types.Operator):
                     add_group(context, rect)
                 return {'FINISHED'}
             return {'RUNNING_MODAL'}
+        if event.type in {'LEFT_CTRL', 'RIGHT_CTRL', 'LEFT_SHIFT', 'RIGHT_SHIFT'} and self.start is not None:
+            self.end = self.point(context, event)
+            self.area.tag_redraw()
+            return {'RUNNING_MODAL'}
         if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
             if self.start is not None:
                 self.end = self.point(context, event)
@@ -969,6 +1376,426 @@ class UVW_OT_uv_group_draw(bpy.types.Operator):
         if event.type in {'WHEELUPMOUSE', 'WHEELDOWNMOUSE', 'MIDDLEMOUSE', 'TRACKPADPAN', 'TRACKPADZOOM'}:
             return {'PASS_THROUGH'}  # navigation
         return {'RUNNING_MODAL'}
+
+
+CURSOR_FOR_HANDLE = {
+    'L': 'MOVE_X', 'R': 'MOVE_X',
+    'B': 'MOVE_Y', 'T': 'MOVE_Y',
+    'SW': 'SCROLL_XY', 'SE': 'SCROLL_XY', 'NE': 'SCROLL_XY', 'NW': 'SCROLL_XY',
+    'MOVE': 'HAND',
+}
+
+
+class UVW_OT_uv_group_edit(bpy.types.Operator):
+    """Interactively edit UV group regions with arrow handles, magnetic docking to neighbours, grid snap (Ctrl) and keyboard arrows"""
+    bl_idname = "uv_workbench.uv_group_edit"
+    bl_label = "Edit UV Group Regions"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        s = getattr(context.scene, "uv_workbench", None) if context.scene else None
+        return bool(context.area and context.area.ui_type == 'UV' and context.window and s and len(s.uv_groups))
+
+    def invoke(self, context, event):
+        key = context.window.as_pointer()
+        # Clicking the button while already editing cleanly finishes the session (toggle).
+        running = _EDITING.get(key)
+        if running is not None:
+            running.finish(context)
+            return {'FINISHED'}
+        drawing = _DRAWING.get(key)
+        if drawing is not None:
+            drawing.finish(context)
+        s = context.scene.uv_workbench
+        if not 0 <= s.uv_group_index < len(s.uv_groups):
+            s.uv_group_index = 0
+        self.area = context.area
+        self.region = window_region(self.area)
+        self.window = context.window
+        self.key = key
+        self.manager = context.window_manager
+        self.hover_handle = None
+        self.drag_handle = None
+        self.drag_start_uv = (0.0, 0.0)
+        self.drag_start_rect = (0.0, 0.0, 1.0, 1.0)
+        self.drag_links = []
+        self.drag_orig_rects = {}
+        self.guides_u = ()
+        self.guides_v = ()
+        self.saved_uvs = None  # lazily captured before first Auto Fit so Esc restores UVs too
+        self.initial_index = s.uv_group_index
+        self.initial_rects = [(g.uid, g.u_min, g.v_min, g.u_max, g.v_max) for g in s.uv_groups]
+        _EDITING[self.key] = self
+        self.manager.uv_workbench_tool_running = True
+        s.uv_groups_show = True
+        self.update_header(context)
+        self.manager.modal_handler_add(self)
+        self.area.tag_redraw()
+        return {'RUNNING_MODAL'}
+
+    def update_header(self, context):
+        s = context.scene.uv_workbench
+        label = ""
+        if 0 <= s.uv_group_index < len(s.uv_groups):
+            g = s.uv_groups[s.uv_group_index]
+            label = f"{g.name}  ·  "
+        link_state = "ON" if s.uv_group_link_edges else "OFF"
+        fit_state = "ON" if s.uv_group_auto_fit else "OFF"
+        self.area.header_text_set(
+            f"{label}Drag arrows/corners  ·  ←↑↓→ nudge (Ctrl/Alt: edge)  ·  "
+            f"Ctrl: grid · Shift: free  ·  L: Link ({link_state}) · F: Fit ({fit_state})  ·  Enter/RMB: Done · Esc: Cancel"
+        )
+
+    def inside(self, event):
+        r = self.region
+        if not (r.x <= event.mouse_x < r.x + r.width and r.y <= event.mouse_y < r.y + r.height):
+            return False
+        return not any(o.type != 'WINDOW' and o.width > 1 and o.height > 1
+                       and o.x <= event.mouse_x < o.x + o.width and o.y <= event.mouse_y < o.y + o.height
+                       for o in self.area.regions)
+
+    def set_cursor(self, handle):
+        try:
+            self.window.cursor_modal_set(CURSOR_FOR_HANDLE.get(handle, 'DEFAULT'))
+        except (AttributeError, ReferenceError, TypeError):
+            pass
+
+    def snapshot_uvs(self, context):
+        if self.saved_uvs is not None or context.mode != 'EDIT_MESH':
+            return
+        saved = {}
+        for mesh in meshes(context, include_unselected=True):
+            mesh.bm.faces.index_update()
+            saved[mesh.obj.name] = [
+                [tuple(loop[mesh.layer].uv) for loop in face.loops]
+                for face in mesh.bm.faces
+            ]
+        self.saved_uvs = saved
+
+    def restore_all(self, context):
+        s = context.scene.uv_workbench
+        by_uid = {uid: (u0, v0, u1, v1) for uid, u0, v0, u1, v1 in self.initial_rects}
+        for group in s.uv_groups:
+            if group.uid in by_uid:
+                group.u_min, group.v_min, group.u_max, group.v_max = by_uid[group.uid]
+        if len(s.uv_groups):
+            s.uv_group_index = max(0, min(self.initial_index, len(s.uv_groups) - 1))
+        if self.saved_uvs and context.mode == 'EDIT_MESH':
+            for mesh in meshes(context, include_unselected=True):
+                coords = self.saved_uvs.get(mesh.obj.name)
+                if coords is None or len(coords) != len(mesh.bm.faces):
+                    continue
+                for face, face_uvs in zip(mesh.bm.faces, coords):
+                    if len(face.loops) != len(face_uvs):
+                        continue
+                    for loop, uv in zip(face.loops, face_uvs):
+                        loop[mesh.layer].uv = uv
+                mesh.flush()
+
+    def finish(self, context):
+        if _EDITING.get(self.key) is self:
+            del _EDITING[self.key]
+            self.manager.uv_workbench_tool_running = False
+        self.drag_handle = None
+        self.guides_u = ()
+        self.guides_v = ()
+        try:
+            self.window.cursor_modal_restore()
+        except (AttributeError, ReferenceError, TypeError):
+            pass
+        try:
+            self.area.header_text_set(None)
+            self.area.tag_redraw()
+        except ReferenceError:
+            pass
+
+    def cancel(self, context):
+        self.finish(context)
+
+    def alive(self):
+        try:
+            return self.area.ui_type == 'UV' and any(region == self.region for region in self.area.regions)
+        except ReferenceError:
+            return False
+
+    def pick_target(self, context, mx, my):
+        """Hit-test the active group first; if missed, hit-test other visible groups (smallest area first)."""
+        s = context.scene.uv_workbench
+        scale = (context.preferences.system.ui_scale or 1.0) if context.preferences else 1.0
+        if 0 <= s.uv_group_index < len(s.uv_groups):
+            active = s.uv_groups[s.uv_group_index]
+            if active.show:
+                handle = hit_test_region(self.region, rect_of(active, margin=False), mx, my, scale)
+                if handle is not None:
+                    return s.uv_group_index, handle
+        candidates = []
+        for idx, group in enumerate(s.uv_groups):
+            if idx == s.uv_group_index or not group.show:
+                continue
+            r = rect_of(group, margin=False)
+            area = max(0.0, r[2] - r[0]) * max(0.0, r[3] - r[1])
+            candidates.append((area, idx, r))
+        candidates.sort(key=lambda item: item[0])
+        for _area, idx, r in candidates:
+            handle = hit_test_region(self.region, r, mx, my, scale)
+            if handle is not None:
+                return idx, handle
+        return None, None
+
+    def begin_drag(self, context, index, handle, mx, my):
+        s = context.scene.uv_workbench
+        s.uv_group_index = index
+        group = s.uv_groups[index]
+        rect = rect_of(group, margin=False)
+        self.drag_handle = handle
+        self.drag_start_uv = self.region.view2d.region_to_view(mx, my)
+        self.drag_start_rect = rect
+        self.drag_links = (linked_neighbors(s.uv_groups, index, handle, rect)
+                           if s.uv_group_link_edges and handle != 'MOVE' else [])
+        self.drag_orig_rects = {index: rect}
+        for idx, _attr, orig in self.drag_links:
+            self.drag_orig_rects[idx] = orig
+        self.guides_u = ()
+        self.guides_v = ()
+        self.set_cursor(handle)
+        self.update_header(context)
+        self.area.tag_redraw()
+
+    def apply_drag(self, context, event):
+        s = context.scene.uv_workbench
+        index = s.uv_group_index
+        if not 0 <= index < len(s.uv_groups):
+            return
+        group = s.uv_groups[index]
+        mx = event.mouse_x - self.region.x
+        my = event.mouse_y - self.region.y
+        view = self.region.view2d
+        u_now, v_now = view.region_to_view(mx, my)
+        scale = (context.preferences.system.ui_scale or 1.0) if context.preferences else 1.0
+        reach = 10.0 * scale
+        grid_step = (1.0 / max(1, s.uv_group_snap)) if event.ctrl else 0.0
+        free = bool(event.shift)
+        skip = {index} | {idx for idx, _attr, _orig in self.drag_links}
+        u_targets, v_targets = snap_targets(context, skip)
+        u0, v0, u1, v1 = self.drag_start_rect
+        handle = self.drag_handle
+
+        if handle == 'MOVE':
+            du = u_now - self.drag_start_uv[0]
+            dv = v_now - self.drag_start_uv[1]
+            nu0, nv0, nu1, nv1, gu, gv = snap_move_rect(
+                u0, v0, u1, v1, du, dv, u_targets, v_targets, view, reach, grid_step, free)
+            group.u_min, group.v_min, group.u_max, group.v_max = nu0, nv0, nu1, nv1
+            self.guides_u, self.guides_v = gu, gv
+        else:
+            nu0, nv0, nu1, nv1 = u0, v0, u1, v1
+            gu, gv = [], []
+            move_l = 'L' in handle or handle in {'SW', 'NW'}
+            move_r = 'R' in handle or handle in {'SE', 'NE'}
+            move_b = 'B' in handle or handle in {'SW', 'SE'}
+            move_t = 'T' in handle or handle in {'NW', 'NE'}
+
+            if move_l:
+                val, guide = snap_axis(u_now, u_targets[0], u_targets[1],
+                                       lambda u: view.view_to_region(u, v_now, clip=False)[0], mx, reach, grid_step, free)
+                nu0 = min(val, nu1 - MIN_REGION)
+                if guide is not None and abs(nu0 - guide) <= 1e-5:
+                    gu.append(guide)
+            elif move_r:
+                val, guide = snap_axis(u_now, u_targets[0], u_targets[1],
+                                       lambda u: view.view_to_region(u, v_now, clip=False)[0], mx, reach, grid_step, free)
+                nu1 = max(val, nu0 + MIN_REGION)
+                if guide is not None and abs(nu1 - guide) <= 1e-5:
+                    gu.append(guide)
+
+            if move_b:
+                val, guide = snap_axis(v_now, v_targets[0], v_targets[1],
+                                       lambda v: view.view_to_region(u_now, v, clip=False)[1], my, reach, grid_step, free)
+                nv0 = min(val, nv1 - MIN_REGION)
+                if guide is not None and abs(nv0 - guide) <= 1e-5:
+                    gv.append(guide)
+            elif move_t:
+                val, guide = snap_axis(v_now, v_targets[0], v_targets[1],
+                                       lambda v: view.view_to_region(u_now, v, clip=False)[1], my, reach, grid_step, free)
+                nv1 = max(val, nv0 + MIN_REGION)
+                if guide is not None and abs(nv1 - guide) <= 1e-5:
+                    gv.append(guide)
+
+            # Clamp against linked neighbouring regions so none of them collapses or inverts.
+            for idx, attr, (lu0, lv0, lu1, lv1) in self.drag_links:
+                if attr == 'u_min':
+                    if move_l:
+                        nu0 = min(nu0, lu1 - MIN_REGION)
+                    elif move_r:
+                        nu1 = min(nu1, lu1 - MIN_REGION)
+                elif attr == 'u_max':
+                    if move_l:
+                        nu0 = max(nu0, lu0 + MIN_REGION)
+                    elif move_r:
+                        nu1 = max(nu1, lu0 + MIN_REGION)
+                elif attr == 'v_min':
+                    if move_b:
+                        nv0 = min(nv0, lv1 - MIN_REGION)
+                    elif move_t:
+                        nv1 = min(nv1, lv1 - MIN_REGION)
+                elif attr == 'v_max':
+                    if move_b:
+                        nv0 = max(nv0, lv0 + MIN_REGION)
+                    elif move_t:
+                        nv1 = max(nv1, lv0 + MIN_REGION)
+
+            group.u_min, group.v_min, group.u_max, group.v_max = nu0, nv0, nu1, nv1
+            for idx, attr, _orig in self.drag_links:
+                neighbor = s.uv_groups[idx]
+                if attr in {'u_min', 'u_max'}:
+                    setattr(neighbor, attr, nu0 if move_l else nu1)
+                else:
+                    setattr(neighbor, attr, nv0 if move_b else nv1)
+            self.guides_u, self.guides_v = tuple(gu), tuple(gv)
+
+        self.update_header(context)
+        self.area.tag_redraw()
+
+    def end_drag(self, context, cancel=False):
+        s = context.scene.uv_workbench
+        touched = set()
+        if cancel:
+            for idx, orig in self.drag_orig_rects.items():
+                if 0 <= idx < len(s.uv_groups):
+                    g = s.uv_groups[idx]
+                    g.u_min, g.v_min, g.u_max, g.v_max = orig
+        else:
+            for idx in self.drag_orig_rects:
+                if 0 <= idx < len(s.uv_groups):
+                    g = s.uv_groups[idx]
+                    g.u_min, g.u_max = sorted((g.u_min, g.u_max))
+                    g.v_min, g.v_max = sorted((g.v_min, g.v_max))
+                    touched.add(g.uid)
+        self.drag_handle = None
+        self.drag_links = []
+        self.drag_orig_rects = {}
+        self.guides_u = ()
+        self.guides_v = ()
+        if not cancel and s.uv_group_auto_fit and touched and context.mode == 'EDIT_MESH':
+            self.snapshot_uvs(context)
+            refit_groups(context, touched)
+        self.update_header(context)
+        self.area.tag_redraw()
+
+    def modal(self, context, event):
+        if _EDITING.get(self.key) is not self:
+            return {'CANCELLED'}
+        if not self.alive():
+            self.finish(context)
+            return {'CANCELLED', 'PASS_THROUGH'}
+        s = context.scene.uv_workbench
+        if not len(s.uv_groups):
+            self.finish(context)
+            return {'FINISHED'}
+
+        # Navigation always passes through (including Maya Alt+RMB zoom).
+        if event.type in {'WHEELUPMOUSE', 'WHEELDOWNMOUSE', 'MIDDLEMOUSE', 'TRACKPADPAN', 'TRACKPADZOOM'}:
+            return {'PASS_THROUGH'}
+        if event.alt and event.type == 'RIGHTMOUSE':
+            return {'PASS_THROUGH'}
+
+        if event.type in {'ESC', 'WINDOW_DEACTIVATE'}:
+            self.restore_all(context)
+            self.finish(context)
+            return {'CANCELLED'}
+
+        if event.type == 'RIGHTMOUSE' and event.value == 'PRESS':
+            if self.drag_handle is not None:
+                self.end_drag(context, cancel=True)
+                return {'RUNNING_MODAL'}
+            self.finish(context)
+            return {'FINISHED'}
+
+        if event.type in {'RET', 'NUMPAD_ENTER', 'SPACE'} and event.value == 'PRESS':
+            if self.drag_handle is not None:
+                self.end_drag(context, cancel=False)
+            self.finish(context)
+            return {'FINISHED'}
+
+        if event.type == 'L' and event.value == 'PRESS' and not event.ctrl and not event.alt:
+            s.uv_group_link_edges = not s.uv_group_link_edges
+            self.update_header(context)
+            self.area.tag_redraw()
+            return {'RUNNING_MODAL'}
+
+        if event.type == 'F' and event.value == 'PRESS' and not event.ctrl and not event.alt:
+            s.uv_group_auto_fit = not s.uv_group_auto_fit
+            self.update_header(context)
+            self.area.tag_redraw()
+            return {'RUNNING_MODAL'}
+
+        if event.type == 'TAB' and event.value == 'PRESS' and self.drag_handle is None:
+            visible = [i for i, g in enumerate(s.uv_groups) if g.show]
+            if visible:
+                pos = (visible.index(s.uv_group_index) + (-1 if event.shift else 1)) % len(visible) if (
+                    s.uv_group_index in visible) else 0
+                s.uv_group_index = visible[pos]
+                self.update_header(context)
+                self.area.tag_redraw()
+            return {'RUNNING_MODAL'}
+
+        if event.type in {'LEFT_ARROW', 'RIGHT_ARROW', 'UP_ARROW', 'DOWN_ARROW'} and event.value == 'PRESS':
+            if self.drag_handle is None and 0 <= s.uv_group_index < len(s.uv_groups):
+                step = 1.0 / max(1, s.uv_group_snap)
+                if event.shift:
+                    step *= 0.25
+                du = (-step if event.type == 'LEFT_ARROW' else step if event.type == 'RIGHT_ARROW' else 0.0)
+                dv = (-step if event.type == 'DOWN_ARROW' else step if event.type == 'UP_ARROW' else 0.0)
+                mode = 'MAX' if event.ctrl else ('MIN' if event.alt else 'MOVE')
+                touched = nudge_region(s.uv_groups, s.uv_group_index, du, dv, mode=mode, link=s.uv_group_link_edges)
+                if s.uv_group_auto_fit and context.mode == 'EDIT_MESH':
+                    self.snapshot_uvs(context)
+                    refit_groups(context, touched)
+                self.update_header(context)
+                self.area.tag_redraw()
+            return {'RUNNING_MODAL'}
+
+        if event.type == 'LEFTMOUSE':
+            if event.value == 'PRESS':
+                if not self.inside(event):
+                    return {'PASS_THROUGH'}
+                mx = event.mouse_x - self.region.x
+                my = event.mouse_y - self.region.y
+                idx, handle = self.pick_target(context, mx, my)
+                if idx is not None and handle is not None:
+                    self.begin_drag(context, idx, handle, mx, my)
+                return {'RUNNING_MODAL'}
+            if event.value == 'RELEASE' and self.drag_handle is not None:
+                self.end_drag(context, cancel=False)
+                return {'RUNNING_MODAL'}
+            return {'RUNNING_MODAL'} if self.drag_handle is not None else {'PASS_THROUGH'}
+
+        if event.type in {'LEFT_CTRL', 'RIGHT_CTRL', 'LEFT_SHIFT', 'RIGHT_SHIFT'} and self.drag_handle is not None:
+            self.apply_drag(context, event)
+            return {'RUNNING_MODAL'}
+
+        if event.type in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE'}:
+            if self.drag_handle is not None:
+                self.apply_drag(context, event)
+                return {'RUNNING_MODAL'}
+            if not self.inside(event):
+                if self.hover_handle is not None:
+                    self.hover_handle = None
+                    self.set_cursor(None)
+                    self.area.tag_redraw()
+                return {'PASS_THROUGH'}
+            mx = event.mouse_x - self.region.x
+            my = event.mouse_y - self.region.y
+            idx, handle = self.pick_target(context, mx, my)
+            new_hover = handle if idx == s.uv_group_index else ('MOVE' if idx is not None else None)
+            if new_hover != self.hover_handle:
+                self.hover_handle = new_hover
+                self.set_cursor(new_hover)
+                self.area.tag_redraw()
+            return {'PASS_THROUGH'}
+
+        return {'RUNNING_MODAL'} if self.drag_handle is not None else {'PASS_THROUGH'}
 
 
 # ------------------------------------------------------------------ interface
@@ -1004,9 +1831,11 @@ def draw_groups_ui(layout, context, compact=False):
     column.separator()
     column.prop(s, "uv_groups_show", text="", icon='OVERLAY')
     if not compact:
+        editing = bool(context.window and _EDITING.get(context.window.as_pointer()) is not None)
         row = layout.row(align=True)
         row.operator("uv_workbench.uv_group_draw", text="Draw Region", icon='SELECT_SET').replace = False
-        group_button(row, 'GRID', "Split into Grid", 'MESH_GRID')
+        row.operator("uv_workbench.uv_group_edit", text="Edit Region", icon='ARROW_LEFTRIGHT', depress=editing)
+        group_button(layout, 'GRID', "Split into Grid", 'MESH_GRID')
     if not 0 <= s.uv_group_index < len(s.uv_groups):
         layout.label(text="Add a group or draw a region in the UV Editor", icon='INFO')
         return
@@ -1048,6 +1877,9 @@ def draw_groups_ui(layout, context, compact=False):
     row = region_layout.row(align=True)
     row.operator("uv_workbench.uv_group_draw", text="Redraw").replace = True
     group_button(row, 'FROM_SELECTION', "From Selection")
+    row = region_layout.row(align=True)
+    row.prop(s, "uv_group_auto_fit", text="Auto Fit", toggle=True)
+    row.prop(s, "uv_group_link_edges", text="Link Borders", toggle=True)
     row = layout.row(align=True)
     group_button(row, 'COPY', "Copy Groups", 'COPYDOWN')
     group_button(row, 'PASTE', "Paste", 'PASTEDOWN')
@@ -1085,7 +1917,7 @@ class UVW_PT_groups(bpy.types.Panel):
         draw_groups_ui(self.layout, context)
 
 
-classes = (UVW_UL_uv_groups, UVW_OT_uv_group, UVW_OT_uv_group_draw, UVW_OT_uv_group_anchor)
+classes = (UVW_UL_uv_groups, UVW_OT_uv_group, UVW_OT_uv_group_draw, UVW_OT_uv_group_edit, UVW_OT_uv_group_anchor)
 
 
 def register():
@@ -1094,11 +1926,12 @@ def register():
 
 
 def unregister():
-    for operator in tuple(_DRAWING.values()):
-        try:
-            operator.finish(bpy.context)
-        except (ReferenceError, AttributeError):
-            pass
-    _DRAWING.clear()
+    for store in (_DRAWING, _EDITING):
+        for operator in tuple(store.values()):
+            try:
+                operator.finish(bpy.context)
+            except (ReferenceError, AttributeError):
+                pass
+        store.clear()
     while _HANDLE:
         bpy.types.SpaceImageEditor.draw_handler_remove(_HANDLE.pop(), 'WINDOW')

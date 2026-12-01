@@ -883,11 +883,16 @@ def uv_groups_menu(context):
         return Menu(linear=[Item("No UV groups yet: UV Editor → N → UV Groups", enabled=False),
                             command_item("New UV Group", 'ADD')])
     listed = lambda action: Menu(linear=[command_item(group.name, action, index) for index, group in enumerate(groups)])
+    in_uv = bool(context.area and context.area.ui_type == 'UV')
+    edit_items = ([DIVIDER,
+                   Item("Edit Regions (Arrows)", lambda c: call('uv_workbench.uv_group_edit', True)),
+                   Item("Draw New Region", lambda c: call('uv_workbench.uv_group_draw', True, replace=False))]
+                  if in_uv else [])
     return Menu(linear=[command_item(f"→ {group.name}", 'UNFOLD', index) for index, group in enumerate(groups)] + [
         DIVIDER, command_item("Auto Group (Best Proportions)", 'AUTO'),
         sub("Fit Without Unfolding", listed('FIT')), sub("Assign Without Moving", listed('ASSIGN')),
         sub("Select Shells of", listed('SELECT')), DIVIDER,
-        command_item("Lay Out All Groups", 'PACK_ALL'), command_item("Remove from Groups", 'UNASSIGN')])
+        command_item("Lay Out All Groups", 'PACK_ALL'), command_item("Remove from Groups", 'UNASSIGN')] + edit_items)
 
 
 def uv_main(context):

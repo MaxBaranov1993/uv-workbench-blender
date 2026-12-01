@@ -96,7 +96,7 @@ def reset(context, obj, mode='OBJECT', mesh_mode='FACE'):
 
 MODAL_OR_POPUP = ('wm.call_menu', 'wm.tool_set_by_id', 'uv_workbench.tool', 'uv_workbench.target_weld', 'uv_workbench.model',
                   'transform.', 'mesh.offset_edge_loops_slide', 'mesh.duplicate_move', 'image.open',
-                  'uv.export_layout', 'uv_workbench.uv_set')
+                  'uv.export_layout', 'uv_workbench.uv_set', 'uv_workbench.uv_group_edit', 'uv_workbench.uv_group_draw')
 
 
 def background_safe_call(idname, invoke=False, **props):

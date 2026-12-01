@@ -565,6 +565,55 @@ assert command('STRAIGHTEN_UNFOLD') == {'CANCELLED'} and uv_of(quad) == before
 bpy.ops.mesh.select_mode(type='FACE')
 print("PASS Rectify keeps the UV area; a closed loop of edges is not flattened", flush=True)
 
+# Interactive Edit Region helpers: snapping, neighbour docking, linked borders, nudging, and refit.
+s.uv_groups.clear()
+left_g = uv_groups.add_group(context, (0.0, 0.5, 0.5, 1.0), "Left")
+right_g = uv_groups.add_group(context, (0.5, 0.5, 1.0, 1.0), "Right")
+s.uv_group_index = 0
+
+class _FakeView:
+    def view_to_region(self, u, v, clip=False):
+        return (u * 1000.0, v * 1000.0)
+
+u_targets, v_targets = uv_groups.snap_targets(context, skip_indices=(0,))
+# Axis snap to neighbour border (0.5) within 10 px reach, grid snap, and free mode.
+val, guide = uv_groups.snap_axis(0.506, u_targets[0], u_targets[1], lambda u: u * 1000.0, 506.0, reach=10.0)
+assert abs(val - 0.5) < 1e-6 and abs(guide - 0.5) < 1e-6, (val, guide)
+val_g, guide_g = uv_groups.snap_axis(0.31, u_targets[0], u_targets[1], lambda u: u * 1000.0, 310.0, reach=10.0, grid_step=0.25)
+assert abs(val_g - 0.25) < 1e-6 and abs(guide_g - 0.25) < 1e-6
+val_f, guide_f = uv_groups.snap_axis(0.506, u_targets[0], u_targets[1], lambda u: u * 1000.0, 506.0, reach=10.0, free=True)
+assert abs(val_f - 0.506) < 1e-6 and guide_f is None
+
+# Moving a region docks its right edge cleanly onto the neighbour's left edge (0.5) preserving width.
+nu0, nv0, nu1, nv1, gu, gv = uv_groups.snap_move_rect(
+    0.1, 0.1, 0.3, 0.3, 0.194, 0.0, u_targets, v_targets, _FakeView(), reach=10.0)
+assert abs(nu1 - 0.5) < 1e-6 and abs((nu1 - nu0) - 0.2) < 1e-6 and 0.5 in gu, (nu0, nu1, gu)
+
+# Linked borders: nudging Left's right edge (+0.1) moves Right's left edge together, keeping them docked.
+links = uv_groups.linked_neighbors(s.uv_groups, 0, 'R', (0.0, 0.5, 0.5, 1.0))
+assert len(links) == 1 and links[0][0] == 1 and links[0][1] == 'u_min', links
+touched = uv_groups.nudge_region(s.uv_groups, 0, 0.1, 0.0, mode='MAX', link=True)
+assert touched == {left_g.uid, right_g.uid}
+assert abs(left_g.u_max - 0.6) < 1e-6 and abs(right_g.u_min - 0.6) < 1e-6
+# Clamping prevents collapsing the linked neighbour below MIN_REGION.
+uv_groups.nudge_region(s.uv_groups, 0, 0.5, 0.0, mode='MAX', link=True)
+assert right_g.u_max - right_g.u_min >= uv_groups.MIN_REGION - 1e-7
+assert abs(left_g.u_max - right_g.u_min) < 1e-6
+
+# Refit groups updates member shells after resizing a region.
+left_g.u_min, left_g.v_min, left_g.u_max, left_g.v_max = 0.0, 0.5, 0.5, 1.0
+left_g.mode = 'FILL'
+left_g.margin = 0.0
+edit(quad)
+bpy.ops.mesh.select_all(action='SELECT')
+assert group_op('UNFOLD', group=0) == {'FINISHED'}
+left_g.u_max = 0.25
+assert uv_groups.refit_groups(context, {left_g.uid}) == 1
+quad_uvs = [p for f in uv_of(quad).values() for p in f]
+assert max(p[0] for p in quad_uvs) <= 0.25 + 1e-4
+assert hasattr(bpy.ops.uv_workbench, "uv_group_edit")
+print("PASS Edit Region snapping, neighbour docking, linked borders, nudging and refit", flush=True)
+
 # Reset Workbench Settings keeps the groups and their ids.
 count, uid = len(s.uv_groups), s.uv_group_uid
 assert command('CLEAR_SETTINGS') == {'FINISHED'}

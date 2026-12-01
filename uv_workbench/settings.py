@@ -162,7 +162,13 @@ class UVW_Settings(bpy.types.PropertyGroup):
         description="Unfold to Group turns shells made of a regular grid of quads into straight rectangles")
     uv_group_snap: IntProperty(
         name="Snap Divisions", default=32, min=1, max=4096,
-        description="Ctrl while drawing a region snaps its corners to this many steps per tile")
+        description="Ctrl while drawing or editing a region snaps its borders to this many steps per tile")
+    uv_group_auto_fit: BoolProperty(
+        name="Auto Fit Shells", default=True,
+        description="Automatically refit the group's shells when its region is resized or moved in Edit Region")
+    uv_group_link_edges: BoolProperty(
+        name="Link Borders", default=False,
+        description="Move touching borders of neighbouring groups together so adjacent regions stay docked")
 
     # 3D View: Maya selection and pivots (select_through.py, pivot.py)
     camera_based_selection: BoolProperty(
