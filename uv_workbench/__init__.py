@@ -3,7 +3,7 @@
 bl_info = {
     "name": "UV Workbench",
     "author": "UV Workbench contributors",
-    "version": (1, 15, 1),
+    "version": (1, 15, 2),
     "blender": (5, 2, 0),
     "location": "3D View and UV Editor > Tool Header / Right Mouse / Sidebar",
     "description": "UV editing, modeling tools, and context-sensitive marking menus",

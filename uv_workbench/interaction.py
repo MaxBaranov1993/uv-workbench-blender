@@ -159,7 +159,9 @@ class UVW_OT_mouse_select(bpy.types.Operator):
         self.area = context.area
         self.region = context.region
         self.handle = None
+        # Blender's uv.select_box has no XOR mode, so Shift (toggle) always takes the add-on's own path.
         self.native = (s.selection_constraint == 'OFF' and s.symmetry == 'OFF'
+                       and _select_operation(event) != 'TOGGLE'
                        and visible_faces(context) > NATIVE_FACE_LIMIT)
         if self.native:
             if self.button == 'MIDDLEMOUSE' or s.mouse_mode == 'DRAG':
@@ -255,7 +257,7 @@ class UVW_OT_mouse_select(bpy.types.Operator):
             x0, x1 = sorted((int(self.start.x), int(point.x)))
             y0, y1 = sorted((int(self.start.y), int(point.y)))
             bpy.ops.uv.select_box(xmin=x0, xmax=x1, ymin=y0, ymax=y1, wait_for_input=False,
-                                  mode={'REPLACE': 'SET', 'ADD': 'ADD', 'REMOVE': 'SUB', 'TOGGLE': 'XOR'}[self.operation])
+                                  mode={'REPLACE': 'SET', 'ADD': 'ADD', 'REMOVE': 'SUB'}[self.operation])
 
     def finish(self, context, cancelled=False):
         if self in _ACTIVE_TOOLS:
@@ -312,8 +314,11 @@ class UVW_OT_mouse_select(bpy.types.Operator):
             context.area.tag_redraw()
             return {'RUNNING_MODAL'}
         if event.type == self.button and event.value == 'RELEASE' and self.native:
-            self.native_select(mouse_point(self.region, event))
-            return self.finish(context)
+            try:
+                self.native_select(mouse_point(self.region, event))
+            finally:
+                result = self.finish(context)
+            return result
         if event.type == self.button and event.value == 'RELEASE':
             if not self.paint and not self.tweak:
                 point = mouse_point(self.region, event)
@@ -781,7 +786,12 @@ class UVW_OT_tool(bpy.types.Operator):
         self.finish(context, True)
 
     def modal(self, context, event):
-        if context.mode != 'EDIT_MESH' or event.type == 'WINDOW_DEACTIVATE':
+        if event.type == 'WINDOW_DEACTIVATE':
+            # Losing focus (Cmd-Tab, another Blender window) ends the stroke but keeps the session's work.
+            self.active_stroke = False
+            self.handle_index = None
+            return {'PASS_THROUGH'}
+        if context.mode != 'EDIT_MESH':
             return self.finish(context, True)
         try:
             if self.area.ui_type != 'UV':

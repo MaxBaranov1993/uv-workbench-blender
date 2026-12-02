@@ -149,6 +149,67 @@ def steps():
     assert not scene.tool_settings.use_uv_select_sync
     yield lambda: shot("uv_groups_trim.png")
     print("PASS from the 3D View the selected faces are unfolded onto the trim", flush=True)
+    # Edit Region with the arrow keys, Enter, then Ctrl+Z / Ctrl+Shift+Z in Edit Mode: regions and UVs follow.
+    def groups():  # undo reallocates the scene in the live UI: read it again every time
+        return bpy.context.scene.uv_workbench
+
+    def layout():
+        return [tuple(round(x, 5) for x in uv_groups.rect_of(g, margin=False)) for g in groups().uv_groups]
+
+    def uv_coords():
+        bm = bmesh.from_edit_mesh(bpy.data.objects['Cube'].data)
+        layer = bm.loops.layers.uv.active
+        return [tuple(round(c, 5) for c in loop[layer].uv) for face in bm.faces for loop in face.loops]
+
+    def undo(kind='undo'):
+        with bpy.context.temp_override(window=win(), area=uv, region=region):
+            assert getattr(bpy.ops.ed, kind)() == {'FINISHED'}
+    def checkpoint():  # the unfold above ran from a script, which pushes no undo step of its own
+        with bpy.context.temp_override(window=win(), area=uv, region=region):
+            bpy.ops.ed.undo_push(message="before Edit Region")
+        S.update(rects=layout(), uvs=uv_coords())
+    yield checkpoint
+    groups().uv_group_index = 0
+    groups().uv_group_auto_fit = True
+
+    def edit_regions():
+        with bpy.context.temp_override(window=win(), area=uv, region=region):
+            bpy.ops.uv_workbench.uv_group_edit('INVOKE_DEFAULT')
+    yield edit_regions
+    yield lambda: ev('MOUSEMOVE', 'NOTHING', uv_px(.5, .3))
+    yield lambda: ev('DOWN_ARROW', 'PRESS', uv_px(.5, .3))
+    yield lambda: ev('DOWN_ARROW', 'RELEASE', uv_px(.5, .3))
+    yield lambda: ev('RET', 'PRESS', uv_px(.5, .3))
+    yield lambda: ev('RET', 'RELEASE', uv_px(.5, .3))
+    yield lambda: None
+    assert not uv_groups._EDITING and layout() != S['rects'], (layout(), S['rects'])
+    assert uv_coords() != S['uvs'], "Auto Fit did not move the members"
+    S['edited'] = (layout(), uv_coords())
+    yield undo
+    yield lambda: None
+    assert layout() == S['rects'], (layout(), S['rects'])
+    assert uv_coords() == S['uvs'], "Ctrl+Z did not bring the UVs back"
+    yield lambda: undo('redo')
+    yield lambda: None
+    assert (layout(), uv_coords()) == S['edited']
+    print("PASS Edit Region: Ctrl+Z in Edit Mode puts regions and UVs back, Ctrl+Shift+Z redoes both", flush=True)
+
+    # A drawn region goes away with Ctrl+Z.
+    count = len(groups().uv_groups)
+    yield draw
+    yield lambda: None
+    a, b = uv_px(.1, .1), uv_px(.4, .4)
+    yield lambda: ev('MOUSEMOVE', 'NOTHING', a)
+    yield lambda: ev('LEFTMOUSE', 'PRESS', a)
+    yield lambda: ev('MOUSEMOVE', 'NOTHING', b, shift=True)
+    yield lambda: ev('LEFTMOUSE', 'RELEASE', b, shift=True)
+    yield lambda: None
+    assert len(groups().uv_groups) == count + 1, len(groups().uv_groups)
+    yield undo
+    yield lambda: None
+    assert len(groups().uv_groups) == count, len(groups().uv_groups)
+    print("PASS Draw Region: Ctrl+Z in Edit Mode removes the drawn region", flush=True)
+
     labels = [i.label for i in mm_menus.uv_main(bpy.context).linear if i]
     assert "UV Groups" in labels, labels
     print("RESULT uv groups (live) passed", flush=True)

@@ -18,7 +18,7 @@ Everything is done with the add-on's own UV code and Blender's unwrap and pack o
 import json
 from collections import deque
 from contextlib import contextmanager
-from math import ceil, cos, log, pi, radians, sqrt
+from math import ceil, cos, isfinite, log, pi, radians, sqrt
 
 import blf
 import bmesh
@@ -33,6 +33,7 @@ from .topology import EPSILON, bounds, connected, meshes, native_uv, selection_m
 
 MIN_REGION = 1e-4  # UVs are single precision: a smaller region would collapse the shells put into it
 LAYER = "uvw_group"  # face attribute: the uid of the UV group the face belongs to (0: none)
+STATE_LAYER = ".uvw_group_state"  # hidden face attribute: which snapshot of the groups this mesh state goes with
 PALETTE = ((.25, .70, 1.0), (1.0, .62, .20), (.45, .85, .40), (.95, .40, .55), (.70, .55, 1.0), (.95, .85, .30),
            (.30, .85, .80), (.90, .50, .90))
 _HANDLE = []
@@ -63,11 +64,17 @@ def rect_of(group, margin=True):
     return u0 + gap, v0 + gap, u1 - gap, v1 - gap
 
 
-def add_group(context, rect, name=""):
+def add_group(context, rect, name="", uid=0):
+    """A new group. uid: keep this membership id (a pasted layout) when no group of the scene has it yet."""
     s = context.scene.uv_workbench
+    taken = {g.uid for g in s.uv_groups}
     group = s.uv_groups.add()
-    s.uv_group_uid += 1
-    group.uid = s.uv_group_uid
+    if 0 < uid < 2 ** 31 and uid not in taken:
+        s.uv_group_uid = max(s.uv_group_uid, uid)
+    else:
+        s.uv_group_uid = max([s.uv_group_uid, *taken]) + 1
+        uid = s.uv_group_uid
+    group.uid = uid
     group.name = name or f"Group {group.uid}"
     group.u_min, group.v_min, group.u_max, group.v_max = rect
     group.color = PALETTE[(group.uid - 1) % len(PALETTE)]
@@ -80,7 +87,7 @@ def groups_to_json(context):
     groups = groups_of(context)
     if not len(groups):
         raise ValueError("There are no UV groups to copy")
-    return json.dumps([{'name': g.name, 'rect': [g.u_min, g.v_min, g.u_max, g.v_max], 'mode': g.mode,
+    return json.dumps([{'uid': g.uid, 'name': g.name, 'rect': [g.u_min, g.v_min, g.u_max, g.v_max], 'mode': g.mode,
                         'anchor': g.anchor, 'margin': g.margin, 'orient': g.orient, 'color': list(g.color),
                         'spread_scale': g.spread_scale, 'spread_step': g.spread_step, 'spread_order': g.spread_order}
                        for g in groups])
@@ -91,10 +98,14 @@ def groups_from_json(context, text):
         items = json.loads(text)
         if not (isinstance(items, list) and items and all(len(item['rect']) == 4 for item in items)):
             raise ValueError
+        rects = [[float(value) for value in item['rect']] for item in items]
+        if not all(isfinite(value) for rect in rects for value in rect):
+            raise ValueError
     except (ValueError, TypeError, KeyError):
         raise ValueError("The clipboard holds no UV groups")
-    for item in items:
-        group = add_group(context, [float(value) for value in item['rect']], str(item.get('name', "")))
+    for item, rect in zip(items, rects):
+        uid = item.get('uid', 0)
+        group = add_group(context, rect, str(item.get('name', "")), uid if isinstance(uid, int) else 0)
         for name in ('mode', 'anchor', 'margin', 'orient', 'color', 'spread_scale', 'spread_step', 'spread_order'):
             if name in item:
                 try:
@@ -117,8 +128,9 @@ def ensure_layers(context):
     for obj in context.objects_in_mode_unique_data:
         if obj.type == 'MESH':
             layers = bmesh.from_edit_mesh(obj.data).faces.layers.int
-            if layers.get(LAYER) is None:
-                layers.new(LAYER)
+            for name in (LAYER, STATE_LAYER):
+                if layers.get(name) is None:
+                    layers.new(name)
 
 
 def members(mesh, uid):
@@ -133,6 +145,152 @@ def tag(mesh, faces, uid):
     layer = group_layer(mesh, create=True)
     for face in faces:
         face[layer] = uid
+
+
+# ------------------------------------------------------------------ undo in Edit Mode
+#
+# The groups live on the scene. In Edit Mode Ctrl+Z only restores the meshes being edited, so a group command
+# would be undone for the UVs and not for the regions. Every command that changes the groups therefore stamps
+# the faces of the edit meshes with a number (a hidden attribute, restored by the mesh undo) and keeps a
+# snapshot of the groups under that number. When an undo or redo in Edit Mode lands on another number, the
+# groups of that number come back. In Object Mode Blender's global undo restores the scene by itself.
+
+_SNAPSHOTS = {}  # (scene session uid, stamp) → groups as JSON
+_STAMP = [0]
+_BEFORE_UNDO = {}  # scene session uid → stamp before the undo / redo step
+_MAX_SNAPSHOTS = 2000
+
+
+def group_state(scene):
+    """The groups of a scene (every property of every group) as text; the active index is kept separately."""
+    s = scene.uv_workbench
+    items = []
+    for group in s.uv_groups:
+        item = {}
+        for prop in group.bl_rna.properties:
+            if prop.identifier == 'rna_type' or prop.is_readonly:
+                continue
+            value = getattr(group, prop.identifier)
+            item[prop.identifier] = list(value) if hasattr(value, '__len__') and not isinstance(value, str) else value
+        items.append(item)
+    return json.dumps({'groups': items, 'uid': s.uv_group_uid}, sort_keys=True)
+
+
+def apply_state(scene, text):
+    s = scene.uv_workbench
+    state = json.loads(text)
+    index = s.uv_group_index
+    s.uv_groups.clear()
+    for item in state['groups']:
+        group = s.uv_groups.add()
+        for name, value in item.items():
+            try:
+                setattr(group, name, value)
+            except (AttributeError, TypeError, ValueError):
+                pass
+    s.uv_group_uid = max([state.get('uid', 0), *(group.uid for group in s.uv_groups)])
+    s.uv_group_index = max(0, min(index, len(s.uv_groups) - 1))
+
+
+def _edit_meshes(scene):
+    """Meshes being edited in the scene, in a stable order: (object, bmesh)."""
+    found = []
+    for obj in sorted(scene.objects, key=lambda o: o.name):
+        data = obj.data
+        if obj.type == 'MESH' and data.is_editmode and data not in (d for _o, d in found):
+            found.append((obj, data))
+    return [(obj, bmesh.from_edit_mesh(data)) for obj, data in found]
+
+
+def read_stamp(scene):
+    """The stamp of the meshes being edited (0: none yet), or None when nothing is in Edit Mode."""
+    edited = _edit_meshes(scene)
+    if not edited:
+        return None
+    for _obj, bm in edited:
+        layer = bm.faces.layers.int.get(STATE_LAYER)
+        if layer is not None and len(bm.faces):
+            bm.faces.ensure_lookup_table()
+            return bm.faces[0][layer]
+    return 0
+
+
+def remember(context, before):
+    """After a command changed the groups in Edit Mode: stamp the meshes so Ctrl+Z / Ctrl+Shift+Z follow."""
+    scene = context.scene
+    if scene is None or context.mode != 'EDIT_MESH':
+        return
+    after = group_state(scene)
+    if after == before:
+        return
+    previous = read_stamp(scene)
+    if previous is None:
+        return
+    if not _STAMP[0]:
+        from random import randint
+        _STAMP[0] = randint(1 << 20, 1 << 29)  # numbers of an earlier session in the file are not mistaken for these
+    _STAMP[0] += 1
+    key = scene.session_uid
+    _SNAPSHOTS[key, previous] = before  # what undoing this command brings back
+    _SNAPSHOTS[key, _STAMP[0]] = after  # what redoing it brings back
+    while len(_SNAPSHOTS) > _MAX_SNAPSHOTS:
+        del _SNAPSHOTS[next(iter(_SNAPSHOTS))]
+    for obj, bm in _edit_meshes(scene):
+        layer = bm.faces.layers.int.get(STATE_LAYER) or bm.faces.layers.int.new(STATE_LAYER)
+        for face in bm.faces:
+            face[layer] = _STAMP[0]
+
+
+@bpy.app.handlers.persistent
+def before_undo(scene, *_args):
+    # A region being drawn or edited ends: the groups may change under it. Ctrl+Z during Edit Region drops the
+    # session's unsaved mesh changes, so its regions go back too (as with Esc).
+    for operator in tuple(_DRAWING.values()):
+        try:
+            operator.finish(bpy.context)
+        except (ReferenceError, AttributeError):
+            pass
+    for operator in tuple(_EDITING.values()):
+        try:
+            operator.restore_all(bpy.context)
+            operator.finish(bpy.context)
+        except (ReferenceError, AttributeError):
+            pass
+    try:
+        stamp = read_stamp(scene)
+    except (ReferenceError, AttributeError):
+        stamp = None
+    if stamp is not None:
+        _BEFORE_UNDO[scene.session_uid] = stamp
+
+
+@bpy.app.handlers.persistent
+def after_undo(scene, *_args):
+    before = _BEFORE_UNDO.pop(scene.session_uid, None)
+    if before is None:
+        return
+    try:
+        stamp = read_stamp(scene)
+    except (ReferenceError, AttributeError):
+        return
+    if stamp is None or stamp == before:
+        return  # the step did not touch the groups (or left Edit Mode: the global undo restored the scene)
+    text = _SNAPSHOTS.get((scene.session_uid, stamp))
+    if text is not None and text != group_state(scene):
+        apply_state(scene, text)
+
+
+@bpy.app.handlers.persistent
+def forget_snapshots(*_args):
+    _SNAPSHOTS.clear()
+    _BEFORE_UNDO.clear()
+
+
+def undo_handlers():
+    handlers = bpy.app.handlers
+    return ((handlers.undo_pre, before_undo), (handlers.redo_pre, before_undo),
+            (handlers.undo_post, after_undo), (handlers.redo_post, after_undo),
+            (handlers.load_post, forget_snapshots))
 
 
 # ------------------------------------------------------------------ placing shells
@@ -187,7 +345,14 @@ def place(mesh, nodes, rect, mode, anchor=4, orient=True):
     if orient and quarter_helps(mode, u1 - u0, v1 - v0, region_width, region_height):
         turn(mesh, nodes, pi / 2)
         u0, v0, u1, v1 = box(mesh, nodes)
+    flat_u, flat_v = u1 - u0 <= EPSILON, v1 - v0 <= EPSILON
     width, height = max(u1 - u0, EPSILON), max(v1 - v0, EPSILON)
+    if mode == 'FIT_V' and flat_v:
+        mode = 'KEEP' if flat_u else 'FIT_U'
+    elif mode == 'FIT_U' and flat_u:
+        mode = 'KEEP' if flat_v else 'FIT_V'
+    elif mode in {'FILL', 'FIT'} and (flat_u or flat_v):
+        mode = 'KEEP' if flat_u and flat_v else ('FIT_V' if flat_u else 'FIT_U')
     if mode == 'FILL':
         scale = Vector((region_width / width, region_height / height))
     elif mode == 'FIT_V':
@@ -307,7 +472,8 @@ def pack(context, shells, rect, rotate, margin):
     try:
         with native_faces(context, face_indices(shells)):
             # The spacing is a share of the region, whatever its size.
-            native_uv(context, 'pack_islands', udim_source='ORIGINAL_AABB', rotate=rotate, scale=True, pin=False,
+            native_uv(context, 'pack_islands', udim_source='ORIGINAL_AABB', rotate=rotate,
+                      rotate_method='CARDINAL', scale=True, pin=False,
                       margin_method='FRACTION', margin=margin * min(region.x, region.y, 1.0))
     except (ValueError, RuntimeError):
         undo()
@@ -833,6 +999,23 @@ def send(context, group, shells):
     if not shells:
         raise ValueError("Select a UV shell or faces first")
     rect = check_region(group)
+    before = [(mesh, {node: mesh.coords(node) for node in nodes}) for mesh, nodes, _faces in shells]
+    try:
+        _send(context, group, shells, rect)
+    except Exception:
+        for mesh, coords in before:
+            for node, point in coords.items():
+                mesh.set_coords(node, point, pins=False)
+        for mesh in {shell[0] for shell in shells}:
+            mesh.flush()
+        raise
+    for mesh, _nodes, faces in shells:
+        tag(mesh, faces, group.uid)
+    for mesh in {shell[0] for shell in shells}:
+        mesh.flush()
+
+
+def _send(context, group, shells, rect):
     if group.mode not in {'FILL', 'KEEP'}:  # Fill stretches on purpose; Move Only leaves the shells as they are
         for mesh, nodes, faces in shells:
             square_texels(mesh, nodes, faces)
@@ -850,10 +1033,6 @@ def send(context, group, shells):
         mode = 'FIT' if group.mode == 'PACK' else group.mode
         for mesh, nodes, _faces in shells:
             place(mesh, nodes, rect, mode, group.anchor, group.orient)
-    for mesh, _nodes, faces in shells:
-        tag(mesh, faces, group.uid)
-    for mesh in {shell[0] for shell in shells}:
-        mesh.flush()
 
 
 def picked_faces(context, create=False):
@@ -945,7 +1124,7 @@ def unfold_to_group(context, group):
     without_uvs = {obj.data for obj in context.objects_in_mode_unique_data
                    if obj.type == 'MESH' and not obj.data.uv_layers}
     candidates = meshes(context, create=True)
-    picked, others, saved_seams = {}, [], []
+    picked, others, saved_seams, mine = {}, [], [], []
     selected_meshes = []
     for mesh in candidates:
         if mode in {'FACE', 'ISLAND'}:
@@ -985,6 +1164,25 @@ def unfold_to_group(context, group):
         # Blender's unwrap also moves UVs of faces around the selection: they are put back.
         others.append((mesh, layer, [(loop, loop[layer].uv.copy()) for face in mesh.bm.faces if face not in faces
                                      for loop in face.loops]))
+        # The picked faces are unfolded as a new shell: their pins would keep them welded to the old one.
+        mine.append((mesh, layer, [(loop, loop[layer].uv.copy(), loop[layer].pin_uv) for face in faces
+                                   for loop in face.loops]))
+        for face in faces:
+            for loop in face.loops:
+                loop[layer].pin_uv = False
+
+    def put_back(uvs=True):
+        if uvs:  # the whole unfold is undone: the outline seams go as well
+            for mesh, seams in saved_seams:
+                for edge, was_seam in seams.items():
+                    edge.seam = was_seam
+        for mesh, layer, loops in mine:
+            for loop, uv, pinned in loops:
+                if uvs:
+                    loop[layer].uv = uv
+                loop[layer].pin_uv = pinned
+            bmesh.update_edit_mesh(mesh.obj.data, loop_triangles=False, destructive=False)
+
     failed = False
     try:
         with native_faces(context, picked):
@@ -992,32 +1190,35 @@ def unfold_to_group(context, group):
                       use_original_bounds=False, margin_method='FRACTION', margin=.01)
     except Exception:
         failed = True
-        for mesh, seams in saved_seams:
-            for edge, was_seam in seams.items():
-                edge.seam = was_seam
         raise
     finally:
         for mesh, layer, loops in others:
             for loop, uv in loops:
                 loop[layer].uv = uv
-            if failed:
-                bmesh.update_edit_mesh(mesh.obj.data, loop_triangles=False, destructive=False)
-    ensure_layers(context)
-    shells = shells_of_faces(meshes(context, include_unselected=True), picked)
-    if not shells:
-        raise ValueError("The selection has no mapped faces")
-    straightened = 0
-    for mesh, _nodes, faces in shells:
-        if _project_planar_world(mesh, faces):
-            continue  # exact 0%-distortion world-space planar projection, upright +Z → +V
-        if s.uv_group_rectify:
-            try:
-                edit.rectify(mesh, faces)
-                straightened += 1
-            except ValueError:
-                pass  # triangles, n-gons, a pole or a closed ring: the unfolded shape is fitted as it is
-    equalize_world_scale(shells)
-    send(context, group, shells)
+        if failed:
+            put_back()
+    try:
+        ensure_layers(context)
+        shells = shells_of_faces(meshes(context, include_unselected=True), picked)
+        if not shells:
+            raise ValueError("The selection has no mapped faces")
+        straightened = 0
+        for mesh, _nodes, faces in shells:
+            if _project_planar_world(mesh, faces):
+                continue  # exact 0%-distortion world-space planar projection, upright +Z → +V
+            if s.uv_group_rectify:
+                try:
+                    edit.rectify(mesh, faces)
+                    straightened += 1
+                except ValueError:
+                    pass  # triangles, n-gons, a pole or a closed ring: the unfolded shape is fitted as it is
+        equalize_world_scale(shells)
+        send(context, group, shells)
+    except Exception:
+        # A refused fit (region too small, ...) leaves the faces, their seams and pins as they were.
+        put_back()
+        raise
+    put_back(uvs=False)  # the pins come back on the new shell
     return len(shells), straightened
 
 
@@ -1167,14 +1368,16 @@ def linked_neighbors(groups, active_index, handle, rect, tol=SNAP_TOL):
         gu0, gv0, gu1, gv1 = rect_of(group, margin=False)
         for axis, value in checks:
             if axis == 0:
-                if abs(gu0 - value) <= tol and not (gv1 < v0 - tol or gv0 > v1 + tol):
+                shared = min(gv1, v1) - max(gv0, v0) > tol
+                if abs(gu0 - value) <= tol and shared:
                     found.append((index, 'u_min', (gu0, gv0, gu1, gv1)))
-                if abs(gu1 - value) <= tol and not (gv1 < v0 - tol or gv0 > v1 + tol):
+                if abs(gu1 - value) <= tol and shared:
                     found.append((index, 'u_max', (gu0, gv0, gu1, gv1)))
             else:
-                if abs(gv0 - value) <= tol and not (gu1 < u0 - tol or gu0 > u1 + tol):
+                shared = min(gu1, u1) - max(gu0, u0) > tol
+                if abs(gv0 - value) <= tol and shared:
                     found.append((index, 'v_min', (gu0, gv0, gu1, gv1)))
-                if abs(gv1 - value) <= tol and not (gu1 < u0 - tol or gu0 > u1 + tol):
+                if abs(gv1 - value) <= tol and shared:
                     found.append((index, 'v_max', (gu0, gv0, gu1, gv1)))
     return found
 
@@ -1273,6 +1476,10 @@ def nudge_region(groups, active_index, du, dv, mode='MOVE', link=False):
             setattr(neighbor, attr, nv1 if mode == 'MAX' else nv0)
         touched.add(neighbor.uid)
     return touched
+
+
+def rect_changed(a, b, tol=1e-7):
+    return any(abs(x - y) > tol for x, y in zip(a, b))
 
 
 def refit_groups(context, uids):
@@ -1505,7 +1712,8 @@ class UVW_OT_uv_group(bpy.types.Operator):
     """UV group commands"""
     bl_idname = "uv_workbench.uv_group"
     bl_label = "UV Group"
-    bl_options = {'REGISTER', 'UNDO'}
+    # No REGISTER: re-running a group command from Adjust Last Operation would act on the changed groups again.
+    bl_options = {'UNDO'}
     action: EnumProperty(items=[
         ('ADD', "New UV Group", "A new group: its region is the bounding box of the selected UVs, or the tile"),
         ('REMOVE', "Remove UV Group", "Remove the active group (its shells stay where they are)"),
@@ -1551,8 +1759,9 @@ class UVW_OT_uv_group(bpy.types.Operator):
         return cls.bl_rna.properties['action'].enum_items[properties.action].description
 
     def draw(self, context):
-        for name in ("rows", "columns", "gap"):
-            self.layout.prop(self, name)
+        if self.action == 'GRID':
+            for name in ("rows", "columns", "gap"):
+                self.layout.prop(self, name)
 
     def invoke(self, context, event):
         self.extend = event.shift
@@ -1563,6 +1772,7 @@ class UVW_OT_uv_group(bpy.types.Operator):
     def execute(self, context):
         # From the 3D View the command works on what is selected there: with UV Sync off the UV Editor keeps a
         # selection of its own, so sync is on for the command (as for the UV commands of the marking menus).
+        before = group_state(context.scene)
         tools = context.tool_settings
         synced = tools.use_uv_select_sync
         from_viewport = (context.area is not None and context.area.type == 'VIEW_3D'
@@ -1578,6 +1788,7 @@ class UVW_OT_uv_group(bpy.types.Operator):
                 tools.use_uv_select_sync = synced
         if message:
             self.report({'INFO'}, message)
+        remember(context, before)
         manager = context.window_manager
         for window in (manager.windows if manager else ()):
             screen = window.screen
@@ -1614,14 +1825,24 @@ class UVW_OT_uv_group(bpy.types.Operator):
             self.need_edit(context)
             ensure_layers(context)
             data = meshes(context, include_unselected=True)
-            count = 0
-            for group in groups:
-                shells = [(mesh, mesh.islands[i][1], mesh.islands[i][0]) for mesh in data for i in members(mesh, group.uid)]
-                if shells:
+            work = [(group, [(mesh, mesh.islands[i][1], mesh.islands[i][0])
+                             for mesh in data for i in members(mesh, group.uid)]) for group in groups]
+            work = [(group, shells) for group, shells in work if shells]
+            if not work:
+                raise ValueError("No shell belongs to a UV group yet")
+            for group, _shells in work:
+                check_region(group)
+            count, refused = 0, []
+            for group, shells in work:
+                try:
                     send(context, group, shells)
                     count += len(shells)
+                except ValueError:
+                    refused.append(group.name)
             if not count:
-                raise ValueError("No shell belongs to a UV group yet")
+                raise ValueError("No group could take its shells: " + ", ".join(refused))
+            if refused:
+                self.report({'WARNING'}, "Left as they were: " + ", ".join(refused))
             return f"Laid out {count} shell(s)"
         if action == 'AUTO':
             self.need_edit(context)
@@ -1637,8 +1858,16 @@ class UVW_OT_uv_group(bpy.types.Operator):
                 wanted.setdefault(group.uid, (group, []))[1].append(shell)
             for group, items in wanted.values():
                 check_region(group)
+            refused = []
             for group, items in wanted.values():
-                send(context, group, items)
+                try:
+                    send(context, group, items)
+                except ValueError:
+                    refused.append(group.name)
+            if len(refused) == len(wanted):
+                raise ValueError("No group could take the shells: " + ", ".join(refused))
+            if refused:
+                self.report({'WARNING'}, "Left as they were (region too small): " + ", ".join(refused))
             return f"{len(shells)} shell(s) → " + ", ".join(sorted(group.name for group, _items in wanted.values()))
         if action == 'UNASSIGN':
             self.need_edit(context)
@@ -1755,7 +1984,6 @@ class UVW_OT_uv_group(bpy.types.Operator):
                 raise ValueError(f"No shell belongs to “{group.name}”")
             return f"{found} shell(s) in {group.name}"
         if action in {'STACK', 'SPREAD_U', 'SPREAD_V', 'SPREAD_UV'}:
-            group.mode = action
             shells = selected_shells(context)
             if not shells:
                 # If nothing is selected, re-lay out the shells that already belong to this group.
@@ -1764,7 +1992,13 @@ class UVW_OT_uv_group(bpy.types.Operator):
                           for mesh in data for i in members(mesh, group.uid)]
             if not shells:
                 raise ValueError(f"Select shells or assign shells to “{group.name}” first")
-            send(context, group, shells)
+            previous = group.mode
+            group.mode = action
+            try:
+                send(context, group, shells)
+            except Exception:
+                group.mode = previous
+                raise
             labels = {'STACK': "Stack", 'SPREAD_U': "Layout X", 'SPREAD_V': "Layout Y", 'SPREAD_UV': "Layout XY"}
             if len(shells) == 1 and action != 'STACK':
                 return f"Only 1 UV shell → {group.name} (use Cut Sharp / Auto Seams / Cut to split into multiple shells)"
@@ -1811,7 +2045,9 @@ class UVW_OT_uv_group_draw(bpy.types.Operator):
         existing = _EDITING.get(self.key)
         if existing is not None:
             existing.finish(context)
+            existing.commit(context)
         self.start = self.end = None
+        self.before = group_state(context.scene)
         self.manager = context.window_manager
         _DRAWING[self.key] = self
         self.manager.uv_workbench_tool_running = True
@@ -1906,7 +2142,7 @@ class UVW_OT_uv_group_draw(bpy.types.Operator):
                 self.end = self.point(context, event)
                 rect = self.rect()
                 self.finish(context)
-                if rect[2] - rect[0] <= 1e-5 or rect[3] - rect[1] <= 1e-5:
+                if rect[2] - rect[0] < MIN_REGION or rect[3] - rect[1] < MIN_REGION:
                     return {'CANCELLED'}
                 if self.replace:
                     try:
@@ -1916,6 +2152,7 @@ class UVW_OT_uv_group_draw(bpy.types.Operator):
                     group.u_min, group.v_min, group.u_max, group.v_max = rect
                 else:
                     add_group(context, rect)
+                remember(context, self.before)
                 return {'FINISHED'}
             return {'RUNNING_MODAL'}
         if event.type in {'LEFT_CTRL', 'RIGHT_CTRL', 'LEFT_SHIFT', 'RIGHT_SHIFT'} and self.start is not None:
@@ -1958,6 +2195,7 @@ class UVW_OT_uv_group_edit(bpy.types.Operator):
         running = _EDITING.get(key)
         if running is not None:
             running.finish(context)
+            running.commit(context)
             return {'FINISHED'}
         drawing = _DRAWING.get(key)
         if drawing is not None:
@@ -1979,7 +2217,10 @@ class UVW_OT_uv_group_edit(bpy.types.Operator):
         self.guides_u = ()
         self.guides_v = ()
         self.saved_uvs = None  # lazily captured before first Auto Fit so Esc restores UVs too
+        self.refitted = set()  # uids of the groups whose shells Auto Fit moved: Esc puts only those back
+        self.grab = (0.0, 0.0)  # pointer-to-border offset of the handle being dragged
         self.initial_index = s.uv_group_index
+        self.before = group_state(context.scene)
         self.initial_rects = [(g.uid, g.u_min, g.v_min, g.u_max, g.v_max) for g in s.uv_groups]
         _EDITING[self.key] = self
         self.manager.uv_workbench_tool_running = True
@@ -2041,8 +2282,12 @@ class UVW_OT_uv_group_edit(bpy.types.Operator):
                 coords = self.saved_uvs.get(mesh.obj.name)
                 if coords is None or len(coords) != len(mesh.bm.faces):
                     continue
+                layer = group_layer(mesh)
+                if layer is None:
+                    continue
                 for face, face_uvs in zip(mesh.bm.faces, coords):
-                    if len(face.loops) != len(face_uvs):
+                    # UV work done meanwhile on other shells stays: only what Auto Fit moved goes back.
+                    if len(face.loops) != len(face_uvs) or face[layer] not in self.refitted:
                         continue
                     for loop, uv in zip(face.loops, face_uvs):
                         loop[mesh.layer].uv = uv
@@ -2067,6 +2312,14 @@ class UVW_OT_uv_group_edit(bpy.types.Operator):
 
     def cancel(self, context):
         self.finish(context)
+        self.commit(context)
+
+    def commit(self, context):
+        """The session ends with its changes kept: they become one step of Ctrl+Z in Edit Mode."""
+        try:
+            remember(context, self.before)
+        except (ReferenceError, AttributeError):
+            pass
 
     def alive(self):
         try:
@@ -2106,6 +2359,13 @@ class UVW_OT_uv_group_edit(bpy.types.Operator):
         self.drag_handle = handle
         self.drag_start_uv = self.region.view2d.region_to_view(mx, my)
         self.drag_start_rect = rect
+        # An edge keeps its distance to the pointer: grabbing a handle off-centre must not make the border jump.
+        u, v = self.drag_start_uv
+        grab_u = (rect[0] - u if 'L' in handle or handle in {'SW', 'NW'} else
+                  rect[2] - u if 'R' in handle or handle in {'SE', 'NE'} else 0.0)
+        grab_v = (rect[1] - v if 'B' in handle or handle in {'SW', 'SE'} else
+                  rect[3] - v if 'T' in handle or handle in {'NW', 'NE'} else 0.0)
+        self.grab = (grab_u, grab_v)
         self.drag_links = (linked_neighbors(s.uv_groups, index, handle, rect)
                            if s.uv_group_link_edges and handle != 'MOVE' else [])
         self.drag_orig_rects = {index: rect}
@@ -2146,6 +2406,9 @@ class UVW_OT_uv_group_edit(bpy.types.Operator):
         else:
             nu0, nv0, nu1, nv1 = u0, v0, u1, v1
             gu, gv = [], []
+            u_now += self.grab[0]
+            v_now += self.grab[1]
+            mx, my = view.view_to_region(u_now, v_now, clip=False)
             move_l = 'L' in handle or handle in {'SW', 'NW'}
             move_r = 'R' in handle or handle in {'SE', 'NE'}
             move_b = 'B' in handle or handle in {'SW', 'SE'}
@@ -2221,32 +2484,40 @@ class UVW_OT_uv_group_edit(bpy.types.Operator):
                     g = s.uv_groups[idx]
                     g.u_min, g.v_min, g.u_max, g.v_max = orig
         else:
-            for idx in self.drag_orig_rects:
+            for idx, orig in self.drag_orig_rects.items():
                 if 0 <= idx < len(s.uv_groups):
                     g = s.uv_groups[idx]
                     g.u_min, g.u_max = sorted((g.u_min, g.u_max))
                     g.v_min, g.v_max = sorted((g.v_min, g.v_max))
-                    touched.add(g.uid)
+                    # A click that only makes a group active must not lay out its shells again.
+                    if rect_changed(rect_of(g, margin=False), orig):
+                        touched.add(g.uid)
         self.drag_handle = None
         self.drag_links = []
         self.drag_orig_rects = {}
         self.guides_u = ()
         self.guides_v = ()
         if not cancel and s.uv_group_auto_fit and touched and context.mode == 'EDIT_MESH':
-            self.snapshot_uvs(context)
-            refit_groups(context, touched)
+            self.refit(context, touched)
         self.update_header(context)
         self.area.tag_redraw()
+
+    def refit(self, context, uids):
+        self.snapshot_uvs(context)
+        self.refitted |= set(uids)
+        refit_groups(context, uids)
 
     def modal(self, context, event):
         if _EDITING.get(self.key) is not self:
             return {'CANCELLED'}
         if not self.alive():
             self.finish(context)
+            self.commit(context)
             return {'CANCELLED', 'PASS_THROUGH'}
         s = context.scene.uv_workbench
         if not len(s.uv_groups):
             self.finish(context)
+            self.commit(context)
             return {'FINISHED'}
 
         # Navigation always passes through (including Maya Alt+RMB zoom).
@@ -2255,7 +2526,19 @@ class UVW_OT_uv_group_edit(bpy.types.Operator):
         if event.alt and event.type == 'RIGHTMOUSE':
             return {'PASS_THROUGH'}
 
-        if event.type in {'ESC', 'WINDOW_DEACTIVATE'}:
+        if event.type == 'WINDOW_DEACTIVATE':
+            # Cmd-Tab or another Blender window: only the drag in progress is dropped, the session goes on.
+            if self.drag_handle is not None:
+                self.end_drag(context, cancel=True)
+            return {'PASS_THROUGH'}
+
+        # Keys and RMB belong to the UV Editor being edited: elsewhere (3D View marking menus, Tab, L, F...)
+        # they keep their usual meaning.
+        if (self.drag_handle is None and event.type not in {'MOUSEMOVE', 'INBETWEEN_MOUSEMOVE', 'LEFTMOUSE'}
+                and not self.inside(event)):
+            return {'PASS_THROUGH'}
+
+        if event.type == 'ESC':
             self.restore_all(context)
             self.finish(context)
             return {'CANCELLED'}
@@ -2265,12 +2548,14 @@ class UVW_OT_uv_group_edit(bpy.types.Operator):
                 self.end_drag(context, cancel=True)
                 return {'RUNNING_MODAL'}
             self.finish(context)
+            self.commit(context)
             return {'FINISHED'}
 
         if event.type in {'RET', 'NUMPAD_ENTER', 'SPACE'} and event.value == 'PRESS':
             if self.drag_handle is not None:
                 self.end_drag(context, cancel=False)
             self.finish(context)
+            self.commit(context)
             return {'FINISHED'}
 
         if event.type == 'L' and event.value == 'PRESS' and not event.ctrl and not event.alt:
@@ -2303,10 +2588,12 @@ class UVW_OT_uv_group_edit(bpy.types.Operator):
                 du = (-step if event.type == 'LEFT_ARROW' else step if event.type == 'RIGHT_ARROW' else 0.0)
                 dv = (-step if event.type == 'DOWN_ARROW' else step if event.type == 'UP_ARROW' else 0.0)
                 mode = 'MAX' if event.ctrl else ('MIN' if event.alt else 'MOVE')
+                before = {g.uid: rect_of(g, margin=False) for g in s.uv_groups}
                 touched = nudge_region(s.uv_groups, s.uv_group_index, du, dv, mode=mode, link=s.uv_group_link_edges)
-                if s.uv_group_auto_fit and context.mode == 'EDIT_MESH':
-                    self.snapshot_uvs(context)
-                    refit_groups(context, touched)
+                touched = {g.uid for g in s.uv_groups
+                           if g.uid in touched and rect_changed(rect_of(g, margin=False), before[g.uid])}
+                if touched and s.uv_group_auto_fit and context.mode == 'EDIT_MESH':
+                    self.refit(context, touched)
                 self.update_header(context)
                 self.area.tag_redraw()
             return {'RUNNING_MODAL'}
@@ -2319,6 +2606,8 @@ class UVW_OT_uv_group_edit(bpy.types.Operator):
                 my = event.mouse_y - self.region.y
                 idx, handle = self.pick_target(context, mx, my)
                 if idx is not None and handle is not None:
+                    if idx != s.uv_group_index:
+                        handle = 'MOVE'  # as the cursor shows: a group that isn't active is picked and moved
                     self.begin_drag(context, idx, handle, mx, my)
                 return {'RUNNING_MODAL'}
             if event.value == 'RELEASE' and self.drag_handle is not None:
@@ -2463,10 +2752,12 @@ class UVW_OT_uv_group_anchor(bpy.types.Operator):
     anchor: IntProperty(min=0, max=8)
 
     def execute(self, context):
+        before = group_state(context.scene)
         try:
             active_group(context).anchor = self.anchor
         except ValueError as error:
             return report_error(self, error)
+        remember(context, before)
         return {'FINISHED'}
 
 
@@ -2504,11 +2795,18 @@ classes = (UVW_UL_uv_groups, UVW_MT_uv_group_pick, UVW_OT_uv_group, UVW_OT_uv_gr
 
 
 def register():
+    for callbacks, callback in undo_handlers():
+        if callback not in callbacks:
+            callbacks.append(callback)
     if not _HANDLE:
         _HANDLE.append(bpy.types.SpaceImageEditor.draw_handler_add(draw_groups, (), 'WINDOW', 'POST_PIXEL'))
 
 
 def unregister():
+    for callbacks, callback in undo_handlers():
+        if callback in callbacks:
+            callbacks.remove(callback)
+    forget_snapshots()
     for store in (_DRAWING, _EDITING):
         for operator in tuple(store.values()):
             try:

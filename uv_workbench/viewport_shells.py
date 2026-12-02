@@ -66,13 +66,22 @@ def pick_face(context, coords):
             continue
         local = obj.matrix_world.inverted_safe()
         start, direction = local @ origin, (local.to_3x3() @ ray).normalized()
-        # Exclude hidden faces so a hidden face in front never blocks picking visible geometry behind it.
-        bm.verts.index_update()
-        tree = BVHTree.FromPolygons([v.co for v in bm.verts], [[v.index for v in f.verts] for f in visible])
+        if len(visible) == len(bm.faces):
+            # Object.ray_cast does not work in Edit Mode; a BVH of the edit mesh builds in C
+            # (about 0.13 s per million faces) and casts in microseconds.
+            bm.faces.index_update()
+            bm.faces.ensure_lookup_table()
+            tree = BVHTree.FromBMesh(bm)
+            faces = bm.faces
+        else:
+            # Exclude hidden faces so a hidden face in front never blocks picking visible geometry behind it.
+            bm.verts.index_update()
+            tree = BVHTree.FromPolygons([v.co for v in bm.verts], [[v.index for v in f.verts] for f in visible])
+            faces = visible
         location, _, index, _ = tree.ray_cast(start, direction)
-        if index is None or index >= len(visible):
+        if index is None or index >= len(faces):
             continue
-        face = visible[index]
+        face = faces[index]
         depth = ((obj.matrix_world @ location) - origin).dot(ray)
         if best[0] is None or depth < best[0]:
             best = (depth, obj, bm, face)
