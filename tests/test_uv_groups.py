@@ -786,6 +786,67 @@ assert max(densities) / min(densities) < 1.02, f"Texel density mismatch across h
 print("PASS Hard-surface Auto-Cut, world-space planar unwrap (non-uniform scale) and equal texel density", flush=True)
 print("PASS Stack, Layout X/Y/XY (Anti-Repeat, Sequential, Step, Scale), Keep UV Cuts and Cut Sharp", flush=True)
 
+# ------------------------------------------------------------------ Fit to Group never stretches the texture
+def stretch_of(obj):
+    """Worst ratio of the long side to the short side of a texel over the faces (1 = square texels)."""
+    bm = bmesh.from_edit_mesh(obj.data)
+    layer = bm.loops.layers.uv.active
+    world = obj.matrix_world
+    worst = 1.0
+    for face in bm.faces:
+        loops = face.loops
+        p0, t0 = world @ loops[0].vert.co, loops[0][layer].uv
+        for i in range(1, len(loops) - 1):
+            e1, e2 = world @ loops[i].vert.co - p0, world @ loops[i + 1].vert.co - p0
+            d1, d2 = loops[i][layer].uv - t0, loops[i + 1][layer].uv - t0
+            det = d1.x * d2.y - d1.y * d2.x
+            if abs(det) < 1e-12:
+                return float('inf')
+            du, dv = (e1 * d2.y - e2 * d1.y) / det, (e2 * d1.x - e1 * d2.x) / det
+            g11, g12, g22 = du.dot(du), du.dot(dv), dv.dot(dv)
+            spread = sqrt(max((g11 + g22) ** 2 / 4 - (g11 * g22 - g12 * g12), 0.0))
+            worst = max(worst, sqrt(((g11 + g22) / 2 + spread) / max((g11 + g22) / 2 - spread, 1e-30)))
+    return worst
+
+
+# Two sides of a 3 m beam (0.2 m and 0.3 m wide, folded at 90°) squeezed onto a strip as one shell, the way a
+# trim mapping leaves them: both sides get the same width and the shell is far too short.
+bpy.ops.object.mode_set(mode='OBJECT')
+fold_mesh = bpy.data.meshes.new("Fold")
+fold_mesh.from_pydata([(0, 0, 0), (.2, 0, 0), (.2, 0, 3), (0, 0, 3), (.2, .3, 0), (.2, .3, 3)], [],
+                      [(0, 1, 2, 3), (1, 4, 5, 2)])
+fold_layer = fold_mesh.uv_layers.new()
+squeezed = {0: [(0, 0), (.5, 0), (.5, .1), (0, .1)], 1: [(.5, 0), (1, 0), (1, .1), (.5, .1)]}
+for poly in fold_mesh.polygons:
+    for index, uv in zip(poly.loop_indices, squeezed[poly.index]):
+        fold_layer.data[index].uv = uv
+fold = bpy.data.objects.new("Fold", fold_mesh)
+scene.collection.objects.link(fold)
+edit(fold)
+assert stretch_of(fold) > 5
+no_stretch = uv_groups.add_group(context, (0.6, 0.0, 0.9, 0.6), "NoStretch")
+no_stretch_index = list(s.uv_groups).index(no_stretch)
+for mode in ('FIT', 'SPREAD_U', 'STACK', 'FIT_V'):
+    no_stretch.mode = mode
+    action = mode if mode in {'SPREAD_U', 'STACK'} else 'FIT'
+    assert group_op(action, group=no_stretch_index) == {'FINISHED'}
+    assert stretch_of(fold) < 1.01, (mode, stretch_of(fold))
+    if mode != 'FIT_V':  # Trim Height may run past the region along U
+        b = bbox(fold)
+        assert b[0] >= .6 - 1e-4 and b[2] <= .9 + 1e-4 and b[1] >= -1e-4 and b[3] <= .6 + 1e-4, (mode, b)
+bm = bmesh.from_edit_mesh(fold.data)
+layer = bm.loops.layers.uv.active
+front = next(f for f in bm.faces if f.normal.y < -.5)
+low_v = next(l[layer].uv.y for l in front.loops if l.vert.co.z < 1)
+high_v = next(l[layer].uv.y for l in front.loops if l.vert.co.z > 2)
+assert high_v > low_v, "the beam stands upright: +Z → +V"
+# Fill still stretches on purpose.
+no_stretch.mode = 'FILL'
+assert group_op('FIT', group=no_stretch_index) == {'FINISHED'}
+assert close(bbox(fold), (.6, 0.0, .9, .6))
+print("PASS Fit, Layout X, Stack and Trim Height take the stretch out of a squeezed folded shell; Fill does not",
+      flush=True)
+
 # Reset Workbench Settings keeps the groups and their ids.
 count, uid = len(s.uv_groups), s.uv_group_uid
 assert command('CLEAR_SETTINGS') == {'FINISHED'}

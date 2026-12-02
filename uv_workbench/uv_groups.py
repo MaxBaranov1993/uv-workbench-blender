@@ -16,6 +16,7 @@ Everything is done with the add-on's own UV code and Blender's unwrap and pack o
 """
 
 import json
+from collections import deque
 from contextlib import contextmanager
 from math import ceil, cos, log, pi, radians, sqrt
 
@@ -677,11 +678,164 @@ def spread_in_region(shells, rect, mode, anchor=4, orient=True, spread_scale=1.0
         move_nodes(mesh, nodes, lambda point: corner + (point - low) * scale)
 
 
+def _metric(g11, g12, g22):
+    """Stretch of a UV map from its metric (world length² per UV length²): 1 for square texels."""
+    det = g11 * g22 - g12 * g12
+    trace = g11 + g22
+    if det <= 1e-24 or trace <= 1e-12:
+        return float('inf')
+    spread = sqrt(max(trace * trace * .25 - det, 0.0))
+    return sqrt((trace * .5 + spread) / max(trace * .5 - spread, 1e-30))
+
+
+def _world_normal(world, face):
+    points = [world @ v.co for v in face.verts]
+    normal = Vector((0.0, 0.0, 0.0))
+    for i in range(1, len(points) - 1):
+        normal += (points[i] - points[0]).cross(points[i + 1] - points[0])
+    return normal.normalized() if normal.length > 1e-12 else None
+
+
+def _unfold_hinged(mesh, nodes, faces):
+    """Lay a shell out flat face by face, turning each face about the edge it shares with one laid out before,
+    the way a folded strip of card is opened: exact for shells that fold only along edges (two sides of a beam,
+    a strip round a pillar), every face keeps its true shape and the first face stands upright (+Z → +V).
+    Nothing changes and False comes back where that is not possible: a face that is not flat, a corner reached
+    from two sides at different places (a box corner), or faces that would come out mirrored."""
+    world = mesh.obj.matrix_world
+    node = mesh.node
+    face_set = set(faces)
+    seed = max(faces, key=lambda f: f.calc_area())
+    normal = _world_normal(world, seed)
+    if normal is None:
+        return False
+    up = Vector((0.0, 0.0, 1.0)) if abs(normal.z) < 0.95 else Vector((0.0, 1.0, 0.0))
+    v_axis = (up - normal * up.dot(normal)).normalized()
+    u_axis = v_axis.cross(normal).normalized()
+    pos = {}
+    for loop in seed.loops:
+        point = world @ loop.vert.co
+        pos[node[loop]] = Vector((point.dot(u_axis), point.dot(v_axis)))
+    size = max(seed.calc_perimeter(), 1e-6)
+    done, queue = {seed}, deque([seed])
+    while queue:
+        face = queue.popleft()
+        for loop in face.loops:
+            a, b = node[loop], node[loop.link_loop_next]
+            for other in mesh.edges[mesh.edge_key(a, b)]:
+                nxt = other.face
+                if nxt in done or nxt not in face_set:
+                    continue
+                n = _world_normal(world, nxt)
+                hinge = {node[l]: world @ l.vert.co for l in nxt.loops if node[l] in (a, b)}
+                if n is None or len(hinge) != 2:
+                    return False
+                pa, pb = hinge[a], hinge[b]
+                ex = pb - pa
+                if ex.length <= 1e-9:
+                    return False
+                ex.normalize()
+                ey = n.cross(ex)
+                dx = pos[b] - pos[a]
+                if dx.length <= 1e-12:
+                    return False
+                dx.normalize()
+                dy = Vector((-dx.y, dx.x))
+                for l in nxt.loops:
+                    d = world @ l.vert.co - pa
+                    if abs(d.dot(n)) > 0.01 * size:           # the face is not flat
+                        return False
+                    p = pos[a] + dx * d.dot(ex) + dy * d.dot(ey)
+                    known = pos.get(node[l])
+                    if known is None:
+                        pos[node[l]] = p
+                    elif (known - p).length > 0.01 * size:     # a corner that does not open flat
+                        return False
+                done.add(nxt)
+                queue.append(nxt)
+    if len(done) != len(face_set) or any(n not in pos for n in nodes):
+        return False
+    for face in faces:                                         # no face may come out mirrored
+        pts = [pos[node[l]] for l in face.loops]
+        area = sum(pts[i].x * pts[i - 1].y - pts[i - 1].x * pts[i].y for i in range(len(pts)))
+        if area > 0:  # the sum above is clockwise-positive: counter-clockwise faces give a negative one
+            return False
+    for n, p in pos.items():
+        mesh.set_coords(n, p, pins=False)
+    return True
+
+
+def square_texels(mesh, nodes, faces, tolerance=1.02):
+    """Take out the stretch a shell carries (texels longer one way than the other, as on a shell squeezed onto a
+    trim strip), so the texture keeps its proportions on the model. Returns True if the shell changed.
+
+    A shell whose texels are square everywhere is left as it is. A flat shell is laid out again from its world
+    plane, and one folded along edges (two sides of a beam) is opened flat about those edges: no stretch at all,
+    walls upright. Any other gets one linear map of its UVs: the square root of its mean metric, a pure stretch
+    along two perpendicular directions with no turn or shear. Either way the
+    shell keeps its centre and its UV area, so its texel density stays the same on average."""
+    world = mesh.obj.matrix_world
+    layer = mesh.layer
+    total = [0.0, 0.0, 0.0]
+    worst = 1.0
+    for face in faces:
+        loops = face.loops
+        p0, t0 = world @ loops[0].vert.co, loops[0][layer].uv
+        g = [0.0, 0.0, 0.0]
+        for i in range(1, len(loops) - 1):
+            e1, e2 = world @ loops[i].vert.co - p0, world @ loops[i + 1].vert.co - p0
+            d1, d2 = loops[i][layer].uv - t0, loops[i + 1][layer].uv - t0
+            det = d1.x * d2.y - d1.y * d2.x
+            weight = e1.cross(e2).length                     # world area of the triangle
+            if weight <= 1e-12:
+                continue
+            if abs(det) <= 1e-12:                            # collapsed in UV: as stretched as it gets
+                worst = float('inf')
+                continue
+            along_u = (e1 * d2.y - e2 * d1.y) / det           # world change per unit of U
+            along_v = (e2 * d1.x - e1 * d2.x) / det           # world change per unit of V
+            g[0] += along_u.dot(along_u) * weight
+            g[1] += along_u.dot(along_v) * weight
+            g[2] += along_v.dot(along_v) * weight
+        if g[0] + g[2] > 0.0:
+            worst = max(worst, _metric(*g))
+            total = [a + b for a, b in zip(total, g)]
+    if worst < tolerance:
+        return False
+    area = _shell_uv_area(mesh, faces)
+    u0, v0, u1, v1 = box(mesh, nodes)
+    centre = Vector(((u0 + u1) * .5, (v0 + v1) * .5))
+    if _project_planar_world(mesh, faces) or _unfold_hinged(mesh, nodes, faces):
+        new_area = _shell_uv_area(mesh, faces)
+        k = sqrt(area / new_area) if area > 1e-12 and new_area > 1e-12 else 1.0
+        u0, v0, u1, v1 = box(mesh, nodes)
+        middle = Vector(((u0 + u1) * .5, (v0 + v1) * .5))
+        move_nodes(mesh, nodes, lambda point: centre + (point - middle) * k)
+        return True
+    g11, g12, g22 = total
+    if _metric(g11, g12, g22) == float('inf'):
+        return False
+    root = sqrt(g11 * g22 - g12 * g12)
+    k = 1.0 / sqrt(g11 + g22 + 2.0 * root)                  # √M = (M + √det·I) / √(trace + 2√det)
+    a11, a12, a22 = (g11 + root) * k, g12 * k, (g22 + root) * k
+    keep = 1.0 / sqrt(a11 * a22 - a12 * a12)                  # same UV area as before
+    cu, cv = centre
+
+    def unstretch(point):
+        x, y = point.x - cu, point.y - cv
+        return Vector((cu + keep * (a11 * x + a12 * y), cv + keep * (a12 * x + a22 * y)))
+    move_nodes(mesh, nodes, unstretch)
+    return True
+
+
 def send(context, group, shells):
     """Put shells [(mesh, nodes, faces)] into a group's region and make them members of the group."""
     if not shells:
         raise ValueError("Select a UV shell or faces first")
     rect = check_region(group)
+    if group.mode not in {'FILL', 'KEEP'}:  # Fill stretches on purpose; Move Only leaves the shells as they are
+        for mesh, nodes, faces in shells:
+            square_texels(mesh, nodes, faces)
     if group.mode == 'PACK' and len(shells) > 1:
         equalize_world_scale(shells)
         if group.orient:
