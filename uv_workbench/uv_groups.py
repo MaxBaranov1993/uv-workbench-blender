@@ -32,6 +32,7 @@ from .topology import EPSILON, bounds, connected, meshes, native_uv, selection_m
 
 MIN_REGION = 1e-4  # UVs are single precision: a smaller region would collapse the shells put into it
 LAYER = "uvw_group"  # face attribute: the uid of the UV group the face belongs to (0: none)
+STATE_LAYER = ".uvw_group_state"  # hidden face attribute: which snapshot of the groups this mesh state goes with
 PALETTE = ((.25, .70, 1.0), (1.0, .62, .20), (.45, .85, .40), (.95, .40, .55), (.70, .55, 1.0), (.95, .85, .30),
            (.30, .85, .80), (.90, .50, .90))
 _HANDLE = []
@@ -126,8 +127,9 @@ def ensure_layers(context):
     for obj in context.objects_in_mode_unique_data:
         if obj.type == 'MESH':
             layers = bmesh.from_edit_mesh(obj.data).faces.layers.int
-            if layers.get(LAYER) is None:
-                layers.new(LAYER)
+            for name in (LAYER, STATE_LAYER):
+                if layers.get(name) is None:
+                    layers.new(name)
 
 
 def members(mesh, uid):
@@ -142,6 +144,152 @@ def tag(mesh, faces, uid):
     layer = group_layer(mesh, create=True)
     for face in faces:
         face[layer] = uid
+
+
+# ------------------------------------------------------------------ undo in Edit Mode
+#
+# The groups live on the scene. In Edit Mode Ctrl+Z only restores the meshes being edited, so a group command
+# would be undone for the UVs and not for the regions. Every command that changes the groups therefore stamps
+# the faces of the edit meshes with a number (a hidden attribute, restored by the mesh undo) and keeps a
+# snapshot of the groups under that number. When an undo or redo in Edit Mode lands on another number, the
+# groups of that number come back. In Object Mode Blender's global undo restores the scene by itself.
+
+_SNAPSHOTS = {}  # (scene session uid, stamp) → groups as JSON
+_STAMP = [0]
+_BEFORE_UNDO = {}  # scene session uid → stamp before the undo / redo step
+_MAX_SNAPSHOTS = 2000
+
+
+def group_state(scene):
+    """The groups of a scene (every property of every group) as text; the active index is kept separately."""
+    s = scene.uv_workbench
+    items = []
+    for group in s.uv_groups:
+        item = {}
+        for prop in group.bl_rna.properties:
+            if prop.identifier == 'rna_type' or prop.is_readonly:
+                continue
+            value = getattr(group, prop.identifier)
+            item[prop.identifier] = list(value) if hasattr(value, '__len__') and not isinstance(value, str) else value
+        items.append(item)
+    return json.dumps({'groups': items, 'uid': s.uv_group_uid}, sort_keys=True)
+
+
+def apply_state(scene, text):
+    s = scene.uv_workbench
+    state = json.loads(text)
+    index = s.uv_group_index
+    s.uv_groups.clear()
+    for item in state['groups']:
+        group = s.uv_groups.add()
+        for name, value in item.items():
+            try:
+                setattr(group, name, value)
+            except (AttributeError, TypeError, ValueError):
+                pass
+    s.uv_group_uid = max([state.get('uid', 0), *(group.uid for group in s.uv_groups)])
+    s.uv_group_index = max(0, min(index, len(s.uv_groups) - 1))
+
+
+def _edit_meshes(scene):
+    """Meshes being edited in the scene, in a stable order: (object, bmesh)."""
+    found = []
+    for obj in sorted(scene.objects, key=lambda o: o.name):
+        data = obj.data
+        if obj.type == 'MESH' and data.is_editmode and data not in (d for _o, d in found):
+            found.append((obj, data))
+    return [(obj, bmesh.from_edit_mesh(data)) for obj, data in found]
+
+
+def read_stamp(scene):
+    """The stamp of the meshes being edited (0: none yet), or None when nothing is in Edit Mode."""
+    edited = _edit_meshes(scene)
+    if not edited:
+        return None
+    for _obj, bm in edited:
+        layer = bm.faces.layers.int.get(STATE_LAYER)
+        if layer is not None and len(bm.faces):
+            bm.faces.ensure_lookup_table()
+            return bm.faces[0][layer]
+    return 0
+
+
+def remember(context, before):
+    """After a command changed the groups in Edit Mode: stamp the meshes so Ctrl+Z / Ctrl+Shift+Z follow."""
+    scene = context.scene
+    if scene is None or context.mode != 'EDIT_MESH':
+        return
+    after = group_state(scene)
+    if after == before:
+        return
+    previous = read_stamp(scene)
+    if previous is None:
+        return
+    if not _STAMP[0]:
+        from random import randint
+        _STAMP[0] = randint(1 << 20, 1 << 29)  # numbers of an earlier session in the file are not mistaken for these
+    _STAMP[0] += 1
+    key = scene.session_uid
+    _SNAPSHOTS[key, previous] = before  # what undoing this command brings back
+    _SNAPSHOTS[key, _STAMP[0]] = after  # what redoing it brings back
+    while len(_SNAPSHOTS) > _MAX_SNAPSHOTS:
+        del _SNAPSHOTS[next(iter(_SNAPSHOTS))]
+    for obj, bm in _edit_meshes(scene):
+        layer = bm.faces.layers.int.get(STATE_LAYER) or bm.faces.layers.int.new(STATE_LAYER)
+        for face in bm.faces:
+            face[layer] = _STAMP[0]
+
+
+@bpy.app.handlers.persistent
+def before_undo(scene, *_args):
+    # A region being drawn or edited ends: the groups may change under it. Ctrl+Z during Edit Region drops the
+    # session's unsaved mesh changes, so its regions go back too (as with Esc).
+    for operator in tuple(_DRAWING.values()):
+        try:
+            operator.finish(bpy.context)
+        except (ReferenceError, AttributeError):
+            pass
+    for operator in tuple(_EDITING.values()):
+        try:
+            operator.restore_all(bpy.context)
+            operator.finish(bpy.context)
+        except (ReferenceError, AttributeError):
+            pass
+    try:
+        stamp = read_stamp(scene)
+    except (ReferenceError, AttributeError):
+        stamp = None
+    if stamp is not None:
+        _BEFORE_UNDO[scene.session_uid] = stamp
+
+
+@bpy.app.handlers.persistent
+def after_undo(scene, *_args):
+    before = _BEFORE_UNDO.pop(scene.session_uid, None)
+    if before is None:
+        return
+    try:
+        stamp = read_stamp(scene)
+    except (ReferenceError, AttributeError):
+        return
+    if stamp is None or stamp == before:
+        return  # the step did not touch the groups (or left Edit Mode: the global undo restored the scene)
+    text = _SNAPSHOTS.get((scene.session_uid, stamp))
+    if text is not None and text != group_state(scene):
+        apply_state(scene, text)
+
+
+@bpy.app.handlers.persistent
+def forget_snapshots(*_args):
+    _SNAPSHOTS.clear()
+    _BEFORE_UNDO.clear()
+
+
+def undo_handlers():
+    handlers = bpy.app.handlers
+    return ((handlers.undo_pre, before_undo), (handlers.redo_pre, before_undo),
+            (handlers.undo_post, after_undo), (handlers.redo_post, after_undo),
+            (handlers.load_post, forget_snapshots))
 
 
 # ------------------------------------------------------------------ placing shells
@@ -1305,6 +1453,7 @@ class UVW_OT_uv_group(bpy.types.Operator):
     def execute(self, context):
         # From the 3D View the command works on what is selected there: with UV Sync off the UV Editor keeps a
         # selection of its own, so sync is on for the command (as for the UV commands of the marking menus).
+        before = group_state(context.scene)
         tools = context.tool_settings
         synced = tools.use_uv_select_sync
         from_viewport = (context.area is not None and context.area.type == 'VIEW_3D'
@@ -1320,6 +1469,7 @@ class UVW_OT_uv_group(bpy.types.Operator):
                 tools.use_uv_select_sync = synced
         if message:
             self.report({'INFO'}, message)
+        remember(context, before)
         manager = context.window_manager
         for window in (manager.windows if manager else ()):
             screen = window.screen
@@ -1561,7 +1711,9 @@ class UVW_OT_uv_group_draw(bpy.types.Operator):
         existing = _EDITING.get(self.key)
         if existing is not None:
             existing.finish(context)
+            existing.commit(context)
         self.start = self.end = None
+        self.before = group_state(context.scene)
         self.manager = context.window_manager
         _DRAWING[self.key] = self
         self.manager.uv_workbench_tool_running = True
@@ -1666,6 +1818,7 @@ class UVW_OT_uv_group_draw(bpy.types.Operator):
                     group.u_min, group.v_min, group.u_max, group.v_max = rect
                 else:
                     add_group(context, rect)
+                remember(context, self.before)
                 return {'FINISHED'}
             return {'RUNNING_MODAL'}
         if event.type in {'LEFT_CTRL', 'RIGHT_CTRL', 'LEFT_SHIFT', 'RIGHT_SHIFT'} and self.start is not None:
@@ -1708,6 +1861,7 @@ class UVW_OT_uv_group_edit(bpy.types.Operator):
         running = _EDITING.get(key)
         if running is not None:
             running.finish(context)
+            running.commit(context)
             return {'FINISHED'}
         drawing = _DRAWING.get(key)
         if drawing is not None:
@@ -1732,6 +1886,7 @@ class UVW_OT_uv_group_edit(bpy.types.Operator):
         self.refitted = set()  # uids of the groups whose shells Auto Fit moved: Esc puts only those back
         self.grab = (0.0, 0.0)  # pointer-to-border offset of the handle being dragged
         self.initial_index = s.uv_group_index
+        self.before = group_state(context.scene)
         self.initial_rects = [(g.uid, g.u_min, g.v_min, g.u_max, g.v_max) for g in s.uv_groups]
         _EDITING[self.key] = self
         self.manager.uv_workbench_tool_running = True
@@ -1823,6 +1978,14 @@ class UVW_OT_uv_group_edit(bpy.types.Operator):
 
     def cancel(self, context):
         self.finish(context)
+        self.commit(context)
+
+    def commit(self, context):
+        """The session ends with its changes kept: they become one step of Ctrl+Z in Edit Mode."""
+        try:
+            remember(context, self.before)
+        except (ReferenceError, AttributeError):
+            pass
 
     def alive(self):
         try:
@@ -2015,10 +2178,12 @@ class UVW_OT_uv_group_edit(bpy.types.Operator):
             return {'CANCELLED'}
         if not self.alive():
             self.finish(context)
+            self.commit(context)
             return {'CANCELLED', 'PASS_THROUGH'}
         s = context.scene.uv_workbench
         if not len(s.uv_groups):
             self.finish(context)
+            self.commit(context)
             return {'FINISHED'}
 
         # Navigation always passes through (including Maya Alt+RMB zoom).
@@ -2049,12 +2214,14 @@ class UVW_OT_uv_group_edit(bpy.types.Operator):
                 self.end_drag(context, cancel=True)
                 return {'RUNNING_MODAL'}
             self.finish(context)
+            self.commit(context)
             return {'FINISHED'}
 
         if event.type in {'RET', 'NUMPAD_ENTER', 'SPACE'} and event.value == 'PRESS':
             if self.drag_handle is not None:
                 self.end_drag(context, cancel=False)
             self.finish(context)
+            self.commit(context)
             return {'FINISHED'}
 
         if event.type == 'L' and event.value == 'PRESS' and not event.ctrl and not event.alt:
@@ -2247,10 +2414,12 @@ class UVW_OT_uv_group_anchor(bpy.types.Operator):
     anchor: IntProperty(min=0, max=8)
 
     def execute(self, context):
+        before = group_state(context.scene)
         try:
             active_group(context).anchor = self.anchor
         except ValueError as error:
             return report_error(self, error)
+        remember(context, before)
         return {'FINISHED'}
 
 
@@ -2288,11 +2457,18 @@ classes = (UVW_UL_uv_groups, UVW_MT_uv_group_pick, UVW_OT_uv_group, UVW_OT_uv_gr
 
 
 def register():
+    for callbacks, callback in undo_handlers():
+        if callback not in callbacks:
+            callbacks.append(callback)
     if not _HANDLE:
         _HANDLE.append(bpy.types.SpaceImageEditor.draw_handler_add(draw_groups, (), 'WINDOW', 'POST_PIXEL'))
 
 
 def unregister():
+    for callbacks, callback in undo_handlers():
+        if callback in callbacks:
+            callbacks.remove(callback)
+    forget_snapshots()
     for store in (_DRAWING, _EDITING):
         for operator in tuple(store.values()):
             try:
